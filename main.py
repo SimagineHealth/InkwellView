@@ -29,6 +29,9 @@ CONFIG_PATH = ROOT / "config.json"
 config = DashboardConfig.load(CONFIG_PATH)
 hardware = ModbusController()
 values: dict[str, float] = {}
+data_unavailable_reason = (
+    "Not connected. Connect to a serial device to view pressure readings."
+)
 setpoint = next(
     (
         component.minimum
@@ -100,22 +103,28 @@ async def apply_gcode(line: str) -> str:
 
 
 async def polling_loop() -> None:
-    global values
+    global values, data_unavailable_reason
     while True:
-        try:
-            values = await hardware.read_measurements(config.components, setpoint)
-        except Exception as error:
-            hardware.status = f"Polling error: {error}"
-            logger.exception("Modbus polling failed")
+        if not hardware.connected:
+            values = {}
+            hardware.status = "Not connected"
+            data_unavailable_reason = (
+                "Not connected. Connect to a serial device to view pressure readings."
+            )
+        else:
+            try:
+                values = await hardware.read_measurements(config.components)
+                data_unavailable_reason = ""
+            except Exception as error:
+                values = {}
+                data_unavailable_reason = f"Pressure read failed: {error}"
+                hardware.status = f"Polling error: {error}"
+                logger.exception("Modbus polling failed")
         await asyncio.sleep(1)
 
 
 @app.on_startup
 async def start_services() -> None:
-    try:
-        await hardware.reconfigure(config.serial)
-    except Exception:
-        logger.exception("Initial hardware configuration failed")
     asyncio.create_task(polling_loop())
 
 
@@ -174,11 +183,13 @@ def gauge_options(title: str, minimum: float, maximum: float) -> dict[str, Any]:
                 "type": "gauge",
                 "min": minimum,
                 "max": maximum,
+                "splitNumber": 10,
+                "axisTick": {"splitNumber": 1},
                 "progress": {"show": True},
                 "axisLine": {"lineStyle": {"width": 12}},
                 "detail": {"formatter": "{value} psi", "valueAnimation": True},
                 "title": {"show": True, "offsetCenter": [0, "72%"]},
-                "data": [{"value": 0, "name": title}],
+                "data": [],
             }
         ]
     }
@@ -221,13 +232,13 @@ def dashboard() -> None:
             with ui.tab_panel(dashboard_tab):
                 with ui.row().classes("w-full justify-around items-center"):
                     system_gauge = ui.echart(
-                        gauge_options("System Pressure", 0, 70)
+                        gauge_options("System Pressure", 0, 100)
                     ).classes("w-80 h-72")
                     tool_gauge = ui.echart(
-                        gauge_options("Tool Pressure", -14.5, 145)
+                        gauge_options("Tool Pressure", 0, 100)
                     ).classes("w-80 h-72")
-                system_readout = ui.label("System pressure: -- psi").classes("text-xl")
-                tool_readout = ui.label("Tool pressure: -- psi").classes("text-xl")
+                system_readout = ui.label("System pressure: - psi").classes("text-xl")
+                tool_readout = ui.label("Tool pressure: - psi").classes("text-xl")
                 pressure_command = ui.label(f"Command display: {last_command}")
                 with ui.row().classes("items-center"):
                     ui.label("Set system pressure")
@@ -321,18 +332,15 @@ def dashboard() -> None:
                     timeout_input = ui.number(
                         "Timeout (s)", value=config.serial.timeout, min=0.1, step=0.1
                     )
-                enabled_toggle = ui.switch(
-                    "Enable real hardware I/O", value=config.serial.enabled
-                )
                 ui.label(
-                    "Simulation is used until hardware I/O is explicitly enabled. "
+                    "Select a serial port and press Connect to begin hardware I/O. "
                     "Verify all register mappings before sending commands."
                 ).classes("text-amber-800")
                 serial_feedback = ui.label(hardware.status)
                 ui.button(
-                    "Save and connect",
-                    icon="save",
-                    on_click=lambda: save_serial_settings(),
+                    "Connect",
+                    icon="link",
+                    on_click=lambda: connect_serial(),
                 )
 
             with ui.tab_panel(component_tab):
@@ -418,7 +426,8 @@ def dashboard() -> None:
             command_feedback.set_text(str(error))
             ui.notify(str(error), type="negative")
 
-    async def save_serial_settings() -> None:
+    async def connect_serial() -> None:
+        global values, data_unavailable_reason
         new_settings = SerialSettings(
             port=port_select.value or "",
             baudrate=int(baud_input.value),
@@ -426,18 +435,24 @@ def dashboard() -> None:
             parity=parity_select.value,
             stopbits=float(stop_select.value),
             timeout=float(timeout_input.value),
-            enabled=enabled_toggle.value,
         )
         try:
             new_settings.validate()
-            await hardware.reconfigure(new_settings)
+            if not new_settings.port.strip():
+                raise ValueError("Select a serial port before connecting.")
             config.serial = new_settings
             config.save(CONFIG_PATH)
+            values = {}
+            data_unavailable_reason = "Waiting for pressure readings."
+            await hardware.connect(new_settings)
+            if emergency_stopped:
+                await hardware.emergency_stop(setpoint_component())
             serial_feedback.set_text(hardware.status)
             status_label.set_text(hardware.status)
             ui.notify(hardware.status, type="positive")
         except Exception as error:
             logger.exception("Could not apply serial settings")
+            data_unavailable_reason = f"Could not connect: {error}"
             serial_feedback.set_text(f"Connection error: {error}")
             status_label.set_text(f"Connection error: {error}")
             ui.notify(str(error), type="negative")
@@ -477,6 +492,7 @@ def dashboard() -> None:
             ui.notify(str(error), type="negative")
 
     def refresh_dashboard() -> None:
+        nonlocal data_unavailable_notified
         measurements = [
             item for item in config.components if item.role == "Measurement"
         ]
@@ -488,19 +504,42 @@ def dashboard() -> None:
             (item for item in measurements if item.name == "Tool Pressure"),
             measurements[1] if len(measurements) > 1 else None,
         )
-        system = values.get(system_component.name, 0) if system_component else 0
-        tool = values.get(tool_component.name, 0) if tool_component else 0
-        system_gauge.options["series"][0]["data"][0]["value"] = round(system, 2)
-        tool_gauge.options["series"][0]["data"][0]["value"] = round(tool, 2)
+        system = values.get(system_component.name) if system_component else None
+        tool = values.get(tool_component.name) if tool_component else None
+        system_gauge.options["series"][0]["data"] = (
+            [{"value": round(system, 2), "name": "System Pressure"}]
+            if system is not None
+            else []
+        )
+        tool_gauge.options["series"][0]["data"] = (
+            [{"value": round(tool, 2), "name": "Tool Pressure"}]
+            if tool is not None
+            else []
+        )
         system_gauge.update()
         tool_gauge.update()
-        system_readout.set_text(f"System pressure: {system:.2f} psi")
-        tool_readout.set_text(f"Tool pressure: {tool:.2f} psi")
+        system_readout.set_text(
+            f"System pressure: {system:.2f} psi"
+            if system is not None
+            else "System pressure: - psi"
+        )
+        tool_readout.set_text(
+            f"Tool pressure: {tool:.2f} psi"
+            if tool is not None
+            else "Tool pressure: - psi"
+        )
+        data_available = system is not None and tool is not None
+        if not data_available and not data_unavailable_notified:
+            ui.notify(data_unavailable_reason or "Pressure data unavailable.", type="warning")
+            data_unavailable_notified = True
+        elif data_available:
+            data_unavailable_notified = False
         status_label.set_text(hardware.status)
         pressure_command.set_text(f"Command display: {last_command}")
         stop_button.set_text("E-STOP ACTIVE" if emergency_stopped else "E-STOP")
         stop_button.props("color=grey" if emergency_stopped else "color=red")
 
+    data_unavailable_notified = False
     ui.timer(1, refresh_dashboard)
 
 

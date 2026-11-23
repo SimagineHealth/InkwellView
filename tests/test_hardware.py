@@ -14,23 +14,47 @@ class SuccessfulResponse:
 class FakeModbusClient:
     def __init__(self):
         self.writes = []
+        self.connected = False
+
+    async def connect(self):
+        self.connected = True
+        return True
+
+    async def close(self):
+        self.connected = False
 
     async def write_register(self, **kwargs):
         self.writes.append(kwargs)
         return SuccessfulResponse()
 
 
-class HardwareSimulationTests(unittest.TestCase):
-    def test_default_mode_is_simulated_and_pressure_tracks_setpoint(self):
+class HardwareConnectionTests(unittest.TestCase):
+    def test_starts_disconnected_and_data_and_commands_require_connection(self):
         async def exercise():
             controller = ModbusController()
-            await controller.reconfigure(SerialSettings())
             config = DashboardConfig()
-            readings = await controller.read_measurements(config.components, 10)
-            self.assertEqual(controller.status, "Simulation mode")
-            self.assertEqual(readings["Extrusion Pressure"], 2)
-            self.assertEqual(readings["Tool Pressure"], 1.92)
-            await controller.write_command(config.components[1], 10)
+            self.assertFalse(controller.connected)
+            self.assertEqual(controller.status, "Not connected")
+            with self.assertRaisesRegex(ConnectionError, "not connected"):
+                await controller.read_measurements(config.components)
+            with self.assertRaisesRegex(ConnectionError, "not connected"):
+                await controller.write_command(config.components[1], 10)
+
+        asyncio.run(exercise())
+
+    def test_connect_opens_client_only_when_requested(self):
+        async def exercise():
+            controller = ModbusController()
+            client = FakeModbusClient()
+            with patch(
+                "inkwell_dashboard.hardware.AsyncModbusSerialClient",
+                return_value=client,
+            ) as client_factory:
+                await controller.connect(SerialSettings(port="COM_TEST"))
+
+            client_factory.assert_called_once()
+            self.assertTrue(controller.connected)
+            self.assertEqual(controller.status, "Connected to COM_TEST")
             await controller.close()
 
         asyncio.run(exercise())
@@ -49,7 +73,7 @@ class HardwareSimulationTests(unittest.TestCase):
             controller = ModbusController()
             client = FakeModbusClient()
             controller._client = client
-            controller._simulation = False
+            client.connected = True
             component = DashboardConfig().components[1]
             component.minimum = 1
 

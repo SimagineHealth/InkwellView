@@ -12,9 +12,10 @@ python -m pip install -r requirements.txt
 python main.py
 ```
 
-Open <http://127.0.0.1:8080>. The app starts in simulation mode; select and
-enable a serial device in **Modbus / Serial Setup** only when hardware is ready.
-Configuration is saved locally in `config.json`.
+Open <http://127.0.0.1:8080>. The dashboard starts disconnected and displays
+`-` for unavailable pressure readings. In **Modbus / Serial Setup**, the last
+used port is preselected and available ports are listed. Press **Connect** to
+open the serial connection; configuration is saved locally in `config.json`.
 
 ## G-code and remote control
 

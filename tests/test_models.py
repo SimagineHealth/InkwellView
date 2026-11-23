@@ -1,3 +1,4 @@
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -11,10 +12,6 @@ class ConfigurationTests(unittest.TestCase):
         self.assertEqual(len(config.components), 3)
         config.validate()
 
-    def test_enabled_serial_requires_port(self):
-        with self.assertRaisesRegex(ValueError, "Select a serial port"):
-            SerialSettings(enabled=True).validate()
-
     def test_config_round_trips(self):
         config = DashboardConfig()
         with tempfile.TemporaryDirectory() as directory:
@@ -22,6 +19,18 @@ class ConfigurationTests(unittest.TestCase):
             config.save(path)
             restored = DashboardConfig.load(path)
         self.assertEqual(config, restored)
+
+    def test_legacy_serial_enabled_flag_is_ignored(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "config.json"
+            path.write_text(
+                json.dumps({"serial": {"port": "COM3", "enabled": True}}),
+                encoding="utf-8",
+            )
+            config = DashboardConfig.load(path)
+
+        self.assertEqual(config.serial.port, "COM3")
+        self.assertFalse(hasattr(config.serial, "enabled"))
 
 
 if __name__ == "__main__":

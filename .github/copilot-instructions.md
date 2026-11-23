@@ -9,13 +9,20 @@ system. The application entry point is `main.py`; dependencies belong in
 ## Architecture and safety
 
 - Keep hardware communication asynchronous and isolate it from UI rendering.
-- Start in simulation mode. Real serial I/O must be explicitly enabled by the
-  user in setup; never silently connect to or actuate hardware.
+- Start disconnected with no simulated readings or outputs. Only open a serial
+  connection after the user presses Connect; retain the last selected port and
+  list all currently available ports in setup.
+- Show `-` for unavailable pressure readings and notify the user when pressure
+  data is unavailable; never substitute zero for missing data.
 - Recreate/close the Modbus client when serial settings change.
 - Surface serial and Modbus failures in the UI and logs; a polling failure must
   not terminate the polling loop.
-- The always-visible emergency stop must inhibit software-issued commands.
-  Do not represent it as a certified or hardware-enforced safety interlock.
+- On emergency stop, latch output inhibition at the hardware-write boundary,
+  issue the configured pressure setpoint command at zero, and block every other
+  local or remote command output until explicitly reset with `M999` or the
+  dashboard control. If the zero-pressure command fails, keep the stop latched
+  and surface the failure. This is software-only, not a certified or
+  hardware-enforced safety interlock.
 - Keep user settings persistent in `config.json`, which is local and ignored by
   Git.
 

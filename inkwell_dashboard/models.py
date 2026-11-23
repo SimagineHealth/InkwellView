@@ -18,7 +18,6 @@ class SerialSettings:
     parity: str = "N"
     stopbits: float = 1
     timeout: float = 1.0
-    enabled: bool = False
 
     def validate(self) -> None:
         if self.baudrate <= 0:
@@ -33,8 +32,6 @@ class SerialSettings:
             raise ValueError("Timeout must be greater than zero.")
         if not math.isfinite(self.timeout):
             raise ValueError("Timeout must be a finite value.")
-        if self.enabled and not self.port.strip():
-            raise ValueError("Select a serial port before enabling hardware I/O.")
 
 
 @dataclass
@@ -156,7 +153,9 @@ class DashboardConfig:
         if not path.exists():
             return cls()
         payload: dict[str, Any] = json.loads(path.read_text(encoding="utf-8"))
-        serial = SerialSettings(**payload.get("serial", {}))
+        serial_settings = payload.get("serial", {}).copy()
+        serial_settings.pop("enabled", None)
+        serial = SerialSettings(**serial_settings)
         components = [
             PneumaticComponent(**item)
             for item in payload.get("components", [asdict(c) for c in default_components()])
