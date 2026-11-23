@@ -1,0 +1,47 @@
+# Inkwell Control Dashboard
+
+NiceGUI dashboard for pneumatic pressure monitoring and control.
+Requires Python 3.10 or newer.
+
+## Quick start (Windows)
+
+```powershell
+py -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install -r requirements.txt
+python main.py
+```
+
+Open <http://127.0.0.1:8080>. The app starts in simulation mode; select and
+enable a serial device in **Modbus / Serial Setup** only when hardware is ready.
+Configuration is saved locally in `config.json`.
+
+## G-code and remote control
+
+The local G-code input and `/ws/control` WebSocket accept:
+
+- `G0 S<psi>` or `G1 S<psi>` to set the configured pressure setpoint.
+- `M112` to command zero pressure and latch the software emergency stop, blocking
+  local and remote command outputs until reset.
+- `M999` to clear the software stop.
+
+Set `INKWELL_CONTROL_TOKEN` to a strong secret to enable remote control. First
+send `{"type":"auth","token":"<secret>"}`; after the successful auth response,
+the WebSocket accepts G-code JSON such as
+`{"type":"gcode","line":"G1 S12.5"}` and responds with a JSON status. For
+network access, set `INKWELL_HOST` to the desired interface and protect the
+dashboard with suitable network controls.
+The emergency stop only inhibits commands issued through this application; it
+is not a physical safety circuit. Use the machine's independent, hardware-rated
+emergency stop.
+
+## Modbus assumptions
+
+Measurement components are read from input registers. Analog commands are
+written to holding registers and on/off commands to coils. A component's scale
+converts raw register values to displayed engineering units (`value = raw ×
+scale`); analog command values are converted back to raw register values.
+Confirm these register tables and scaling conventions with the actual device
+manuals before enabling hardware control.
+
+Run the focused tests with `python -m unittest discover -s tests`.

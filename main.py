@@ -1,0 +1,513 @@
+"""Inkwell pneumatic control dashboard."""
+
+from __future__ import annotations
+
+import asyncio
+import hmac
+import logging
+import os
+from pathlib import Path
+from typing import Any
+
+from fastapi import WebSocket, WebSocketDisconnect
+from nicegui import app, ui
+from serial.tools import list_ports
+
+from inkwell_dashboard.gcode import parse_gcode
+from inkwell_dashboard.hardware import ModbusController
+from inkwell_dashboard.models import (
+    DashboardConfig,
+    PneumaticComponent,
+    SerialSettings,
+)
+
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
+
+ROOT = Path(__file__).resolve().parent
+CONFIG_PATH = ROOT / "config.json"
+config = DashboardConfig.load(CONFIG_PATH)
+hardware = ModbusController()
+values: dict[str, float] = {}
+setpoint = next(
+    (
+        component.minimum
+        for component in config.components
+        if component.name == "Extrusion Pressure Setpoint"
+        and component.role == "Command"
+        and component.value_type == "analog"
+    ),
+    next(
+        component.minimum
+        for component in config.components
+        if component.role == "Command" and component.value_type == "analog"
+    ),
+)
+last_command = "Ready"
+emergency_stopped = False
+
+
+def setpoint_component() -> PneumaticComponent:
+    component = next(
+        (
+            item
+            for item in config.components
+            if item.name == "Extrusion Pressure Setpoint"
+            and item.role == "Command"
+            and item.value_type == "analog"
+        ),
+        next(
+            (
+                item
+                for item in config.components
+                if item.role == "Command" and item.value_type == "analog"
+            ),
+            None,
+        ),
+    )
+    if component is None:
+        raise ValueError("Configure an Extrusion Pressure Setpoint command component.")
+    return component
+
+
+async def apply_gcode(line: str) -> str:
+    global setpoint, last_command, emergency_stopped
+    command = parse_gcode(line)
+    if command.action == "estop":
+        emergency_stopped = True
+        setpoint = 0
+        try:
+            await hardware.emergency_stop(setpoint_component())
+        except Exception:
+            last_command = "M112 — stop latched; failed to command zero pressure"
+            logger.exception("Emergency stop could not command zero pressure")
+            raise
+        last_command = "M112 — software emergency stop latched; pressure setpoint commanded to 0"
+        return last_command
+    if command.action == "reset_estop":
+        await hardware.clear_emergency_stop()
+        emergency_stopped = False
+        last_command = "M999 — software emergency stop cleared"
+        return last_command
+    if emergency_stopped:
+        raise RuntimeError("Software emergency stop is active; clear it with M999.")
+    component = setpoint_component()
+    assert command.pressure is not None
+    await hardware.write_command(component, command.pressure)
+    setpoint = command.pressure
+    last_command = line.strip()
+    return f"Set pressure to {setpoint:g} {component.units}"
+
+
+async def polling_loop() -> None:
+    global values
+    while True:
+        try:
+            values = await hardware.read_measurements(config.components, setpoint)
+        except Exception as error:
+            hardware.status = f"Polling error: {error}"
+            logger.exception("Modbus polling failed")
+        await asyncio.sleep(1)
+
+
+@app.on_startup
+async def start_services() -> None:
+    try:
+        await hardware.reconfigure(config.serial)
+    except Exception:
+        logger.exception("Initial hardware configuration failed")
+    asyncio.create_task(polling_loop())
+
+
+@app.on_shutdown
+async def stop_services() -> None:
+    await hardware.close()
+
+
+async def websocket_control(websocket: WebSocket) -> None:
+    expected_token = os.getenv("INKWELL_CONTROL_TOKEN", "")
+    if not expected_token:
+        await websocket.close(code=1008, reason="Remote control token is missing or invalid")
+        return
+    await websocket.accept()
+    try:
+        try:
+            authentication: dict[str, Any] = await asyncio.wait_for(
+                websocket.receive_json(), timeout=10
+            )
+        except (asyncio.TimeoutError, ValueError):
+            await websocket.close(code=1008, reason="Authentication required")
+            return
+        if not isinstance(authentication, dict):
+            await websocket.close(code=1008, reason="Authentication required")
+            return
+        supplied_token = authentication.get("token", "")
+        if (
+            authentication.get("type") != "auth"
+            or not isinstance(supplied_token, str)
+            or not hmac.compare_digest(supplied_token, expected_token)
+        ):
+            await websocket.close(code=1008, reason="Remote control token is invalid")
+            return
+        await websocket.send_json({"ok": True, "message": "Authenticated"})
+        while True:
+            message: dict[str, Any] = await websocket.receive_json()
+            if message.get("type") != "gcode" or not isinstance(message.get("line"), str):
+                await websocket.send_json({"ok": False, "error": "Expected {type: 'gcode', line: string}."})
+                continue
+            try:
+                result = await apply_gcode(message["line"])
+                await websocket.send_json({"ok": True, "message": result})
+            except (ValueError, RuntimeError, IOError) as error:
+                await websocket.send_json({"ok": False, "error": str(error)})
+    except WebSocketDisconnect:
+        logger.info("Remote control client disconnected")
+
+
+app.add_api_websocket_route("/ws/control", websocket_control)
+
+
+def gauge_options(title: str, minimum: float, maximum: float) -> dict[str, Any]:
+    return {
+        "series": [
+            {
+                "type": "gauge",
+                "min": minimum,
+                "max": maximum,
+                "progress": {"show": True},
+                "axisLine": {"lineStyle": {"width": 12}},
+                "detail": {"formatter": "{value} psi", "valueAnimation": True},
+                "title": {"show": True, "offsetCenter": [0, "72%"]},
+                "data": [{"value": 0, "name": title}],
+            }
+        ]
+    }
+
+
+@ui.page("/")
+def dashboard() -> None:
+    async def send_component_command(
+        component: PneumaticComponent, value: float | None
+    ) -> None:
+        if value is None:
+            ui.notify("Enter a value for this component.", type="negative")
+            return
+        if emergency_stopped:
+            ui.notify(
+                "Software emergency stop is active; clear it with M999.",
+                type="negative",
+            )
+            return
+        try:
+            await hardware.write_command(component, value)
+            ui.notify(f"{component.name} command sent.", type="positive")
+        except Exception as error:
+            logger.exception("Could not send command for %s", component.name)
+            ui.notify(str(error), type="negative")
+
+    with ui.header().classes("items-center justify-between bg-slate-900 text-white"):
+        ui.label("INKWELL  /  CONTROL").classes("text-lg font-bold tracking-wide")
+        stop_button = ui.button(
+            "E-STOP", icon="warning", color="red", on_click=lambda: toggle_estop()
+        ).props("unelevated")
+
+    status_label = ui.label(hardware.status).classes("text-sm text-slate-600")
+    with ui.row().classes("w-full items-start no-wrap"):
+        with ui.tabs().props("vertical").classes("w-56 shrink-0") as tabs:
+            dashboard_tab = ui.tab("dashboard", label="Data Dashboard", icon="speed")
+            serial_tab = ui.tab("serial", label="Modbus / Serial Setup", icon="settings")
+            component_tab = ui.tab("components", label="Pneumatics Setup", icon="tune")
+        with ui.tab_panels(tabs, value=dashboard_tab).classes("w-full"):
+            with ui.tab_panel(dashboard_tab):
+                with ui.row().classes("w-full justify-around items-center"):
+                    system_gauge = ui.echart(
+                        gauge_options("System Pressure", 0, 70)
+                    ).classes("w-80 h-72")
+                    tool_gauge = ui.echart(
+                        gauge_options("Tool Pressure", -14.5, 145)
+                    ).classes("w-80 h-72")
+                system_readout = ui.label("System pressure: -- psi").classes("text-xl")
+                tool_readout = ui.label("Tool pressure: -- psi").classes("text-xl")
+                pressure_command = ui.label(f"Command display: {last_command}")
+                with ui.row().classes("items-center"):
+                    ui.label("Set system pressure")
+                    pressure_knob = ui.knob(
+                        value=setpoint,
+                        min=setpoint_component().minimum,
+                        max=setpoint_component().maximum,
+                        step=0.1,
+                        show_value=True,
+                        on_change=lambda event: submit_pressure(event.value),
+                    ).props('color="primary" size="150px"')
+                    pressure_value = ui.number(
+                        "Setpoint (psi)",
+                        value=setpoint,
+                        min=setpoint_component().minimum,
+                        max=setpoint_component().maximum,
+                        step=0.1,
+                    )
+                    ui.button("Apply", icon="send", on_click=lambda: submit_pressure(pressure_value.value))
+                ui.separator()
+                with ui.row().classes("w-full items-end"):
+                    gcode_input = ui.input(
+                        "G-code", placeholder="G1 S12.5 or M112"
+                    ).classes("w-96")
+                    ui.button(
+                        "Run command",
+                        icon="play_arrow",
+                        on_click=lambda: submit_gcode(gcode_input.value),
+                    )
+                command_feedback = ui.label(last_command).classes("text-sm")
+                ui.separator()
+                ui.label("Additional command outputs").classes("text-lg font-bold")
+
+                @ui.refreshable
+                def render_command_controls() -> None:
+                    pressure_component = setpoint_component()
+                    other_commands = [
+                        component
+                        for component in config.components
+                        if component.role == "Command" and component is not pressure_component
+                    ]
+                    if not other_commands:
+                        ui.label("Add command components in Pneumatics Setup.")
+                    for component in other_commands:
+                        with ui.row().classes("items-center"):
+                            ui.label(component.name)
+                            if component.value_type == "on/off":
+                                ui.switch(
+                                    value=False,
+                                    on_change=lambda event, item=component: send_component_command(
+                                        item, float(event.value)
+                                    ),
+                                )
+                            else:
+                                value_input = ui.number(
+                                    component.units or "Value",
+                                    value=component.minimum,
+                                    min=component.minimum,
+                                    max=component.maximum,
+                                )
+                                ui.button(
+                                    "Apply",
+                                    on_click=lambda item=component, control=value_input: send_component_command(
+                                        item, float(control.value)
+                                    ),
+                                )
+
+                render_command_controls()
+
+            with ui.tab_panel(serial_tab):
+                ui.label("Serial connection").classes("text-xl font-bold")
+                detected_ports = [port.device for port in list_ports.comports()]
+                port_options = sorted(set(detected_ports + ([config.serial.port] if config.serial.port else [])))
+                port_select = ui.select(
+                    port_options,
+                    value=config.serial.port or None,
+                    label="Serial port",
+                    with_input=True,
+                ).classes("w-80")
+                with ui.row():
+                    baud_input = ui.number("Baud rate", value=config.serial.baudrate, min=1)
+                    bits_select = ui.select(
+                        [5, 6, 7, 8], value=config.serial.bytesize, label="Data bits"
+                    )
+                    parity_select = ui.select(
+                        ["N", "E", "O"], value=config.serial.parity, label="Parity"
+                    )
+                    stop_select = ui.select(
+                        [1, 1.5, 2], value=config.serial.stopbits, label="Stop bits"
+                    )
+                    timeout_input = ui.number(
+                        "Timeout (s)", value=config.serial.timeout, min=0.1, step=0.1
+                    )
+                enabled_toggle = ui.switch(
+                    "Enable real hardware I/O", value=config.serial.enabled
+                )
+                ui.label(
+                    "Simulation is used until hardware I/O is explicitly enabled. "
+                    "Verify all register mappings before sending commands."
+                ).classes("text-amber-800")
+                serial_feedback = ui.label(hardware.status)
+                ui.button(
+                    "Save and connect",
+                    icon="save",
+                    on_click=lambda: save_serial_settings(),
+                )
+
+            with ui.tab_panel(component_tab):
+                ui.label("Pneumatic components").classes("text-xl font-bold")
+                ui.label("Measurement inputs and command outputs are configured independently.")
+
+                @ui.refreshable
+                def render_components() -> None:
+                    for component in config.components:
+                        with ui.expansion(component.name, icon="settings").classes("w-full"):
+                            with ui.grid(columns=3).classes("w-full"):
+                                ui.input("Name").bind_value(component, "name")
+                                ui.input("Model").bind_value(component, "model")
+                                ui.select(
+                                    ["Command", "Measurement"], label="Role"
+                                ).bind_value(component, "role")
+                                ui.select(["analog", "on/off"], label="Value type").bind_value(
+                                    component, "value_type"
+                                )
+                                ui.number("Value minimum").bind_value(component, "minimum")
+                                ui.number("Value maximum").bind_value(component, "maximum")
+                                ui.input("Units").bind_value(component, "units")
+                                ui.number("Signal minimum").bind_value(component, "signal_min")
+                                ui.number("Signal maximum").bind_value(component, "signal_max")
+                                ui.number("Modbus device ID", min=1, max=247).bind_value(
+                                    component, "device_id"
+                                )
+                                ui.input("Device pin").bind_value(component, "pin")
+                                ui.number("Device register", min=0, max=65535).bind_value(
+                                    component, "register"
+                                )
+                                ui.number("Scale", min=0.000001, step=0.001).bind_value(
+                                    component, "scale"
+                                )
+                render_components()
+                component_feedback = ui.label()
+                with ui.row():
+                    ui.button("Add component", icon="add", on_click=lambda: add_component())
+                    ui.button(
+                        "Save components",
+                        icon="save",
+                        on_click=lambda: save_components(),
+                    )
+
+    async def toggle_estop() -> None:
+        try:
+            await apply_gcode("M999" if emergency_stopped else "M112")
+        except (ValueError, RuntimeError, IOError) as error:
+            ui.notify(str(error), type="negative")
+        pressure_knob.set_value(setpoint)
+        pressure_value.set_value(setpoint)
+        pressure_command.set_text(f"Command display: {last_command}")
+        command_feedback.set_text(last_command)
+        stop_button.set_text("E-STOP ACTIVE" if emergency_stopped else "E-STOP")
+        stop_button.props("color=grey" if emergency_stopped else "color=red")
+        command_feedback.set_text(last_command)
+
+    async def submit_pressure(value: float | None) -> None:
+        if value is None:
+            return
+        try:
+            message = await apply_gcode(f"G1 S{float(value):g}")
+            pressure_knob.set_value(setpoint)
+            pressure_value.set_value(setpoint)
+            command_feedback.set_text(message)
+            pressure_command.set_text(f"Command display: {last_command}")
+        except (ValueError, RuntimeError, IOError) as error:
+            ui.notify(str(error), type="negative")
+
+    async def submit_gcode(line: str | None) -> None:
+        if not line:
+            return
+        try:
+            message = await apply_gcode(line)
+            pressure_knob.set_value(setpoint)
+            pressure_value.set_value(setpoint)
+            command_feedback.set_text(message)
+            pressure_command.set_text(f"Command display: {last_command}")
+            if emergency_stopped:
+                stop_button.set_text("E-STOP ACTIVE")
+                stop_button.props("color=grey")
+        except (ValueError, RuntimeError, IOError) as error:
+            command_feedback.set_text(str(error))
+            ui.notify(str(error), type="negative")
+
+    async def save_serial_settings() -> None:
+        new_settings = SerialSettings(
+            port=port_select.value or "",
+            baudrate=int(baud_input.value),
+            bytesize=int(bits_select.value),
+            parity=parity_select.value,
+            stopbits=float(stop_select.value),
+            timeout=float(timeout_input.value),
+            enabled=enabled_toggle.value,
+        )
+        try:
+            new_settings.validate()
+            await hardware.reconfigure(new_settings)
+            config.serial = new_settings
+            config.save(CONFIG_PATH)
+            serial_feedback.set_text(hardware.status)
+            status_label.set_text(hardware.status)
+            ui.notify(hardware.status, type="positive")
+        except Exception as error:
+            logger.exception("Could not apply serial settings")
+            serial_feedback.set_text(f"Connection error: {error}")
+            status_label.set_text(f"Connection error: {error}")
+            ui.notify(str(error), type="negative")
+
+    def add_component() -> None:
+        config.components.append(
+            PneumaticComponent(
+                name=f"New Component {len(config.components) + 1}",
+                model="",
+                role="Command",
+                value_type="on/off",
+                minimum=0,
+                maximum=1,
+                units="",
+                signal_min=0,
+                signal_max=1,
+                device_id=1,
+                pin="",
+                register=0,
+                scale=1,
+            )
+        )
+        render_components.refresh()
+
+    def save_components() -> None:
+        try:
+            for component in config.components:
+                component.device_id = int(component.device_id)
+                component.register = int(component.register)
+            config.validate()
+            config.save(CONFIG_PATH)
+            render_command_controls.refresh()
+            component_feedback.set_text("Component settings saved.")
+            ui.notify("Component settings saved.", type="positive")
+        except (ValueError, OSError) as error:
+            component_feedback.set_text(f"Could not save: {error}")
+            ui.notify(str(error), type="negative")
+
+    def refresh_dashboard() -> None:
+        measurements = [
+            item for item in config.components if item.role == "Measurement"
+        ]
+        system_component = next(
+            (item for item in measurements if item.name == "Extrusion Pressure"),
+            measurements[0] if measurements else None,
+        )
+        tool_component = next(
+            (item for item in measurements if item.name == "Tool Pressure"),
+            measurements[1] if len(measurements) > 1 else None,
+        )
+        system = values.get(system_component.name, 0) if system_component else 0
+        tool = values.get(tool_component.name, 0) if tool_component else 0
+        system_gauge.options["series"][0]["data"][0]["value"] = round(system, 2)
+        tool_gauge.options["series"][0]["data"][0]["value"] = round(tool, 2)
+        system_gauge.update()
+        tool_gauge.update()
+        system_readout.set_text(f"System pressure: {system:.2f} psi")
+        tool_readout.set_text(f"Tool pressure: {tool:.2f} psi")
+        status_label.set_text(hardware.status)
+        pressure_command.set_text(f"Command display: {last_command}")
+        stop_button.set_text("E-STOP ACTIVE" if emergency_stopped else "E-STOP")
+        stop_button.props("color=grey" if emergency_stopped else "color=red")
+
+    ui.timer(1, refresh_dashboard)
+
+
+if __name__ in {"__main__", "__mp_main__"}:
+    ui.run(
+        title="Inkwell Control Dashboard",
+        host=os.getenv("INKWELL_HOST", "127.0.0.1"),
+        port=int(os.getenv("INKWELL_PORT", "8080")),
+        reload=False,
+    )
