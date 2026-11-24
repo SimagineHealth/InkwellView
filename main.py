@@ -14,6 +14,7 @@ from typing import Any
 from fastapi import WebSocket, WebSocketDisconnect
 from nicegui import app, ui
 from nicegui.elements.log import Log
+from pymodbus.exceptions import ModbusIOException
 from serial.tools import list_ports
 
 from inkwell_dashboard.gcode import parse_gcode, parse_gcode_program
@@ -32,7 +33,8 @@ LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
 LOG_FORMAT = "%(asctime)s [%(levelname)s] %(name)s: %(message)s"
 log_formatter = logging.Formatter(LOG_FORMAT)
 root_logger = logging.getLogger()
-root_logger.setLevel(logging.INFO)
+root_logger.setLevel(TRACE_LEVEL)
+logging.getLogger("pymodbus.logging").setLevel(logging.CRITICAL)
 if not any(
     isinstance(handler, logging.StreamHandler)
     and not isinstance(handler, logging.FileHandler)
@@ -42,20 +44,25 @@ if not any(
     console_handler.setLevel(logging.INFO)
     console_handler.setFormatter(log_formatter)
     root_logger.addHandler(console_handler)
-if not any(
-    isinstance(handler, RotatingFileHandler)
-    and Path(handler.baseFilename) == LOG_PATH
-    for handler in root_logger.handlers
-):
+file_handler = next(
+    (
+        handler
+        for handler in root_logger.handlers
+        if isinstance(handler, RotatingFileHandler)
+        and Path(handler.baseFilename) == LOG_PATH
+    ),
+    None,
+)
+if file_handler is None:
     file_handler = RotatingFileHandler(
         LOG_PATH,
         maxBytes=5 * 1024 * 1024,
         backupCount=3,
         encoding="utf-8",
     )
-    file_handler.setLevel(TRACE_LEVEL)
-    file_handler.setFormatter(log_formatter)
     root_logger.addHandler(file_handler)
+file_handler.setLevel(logging.INFO)
+file_handler.setFormatter(log_formatter)
 
 logger = logging.getLogger(__name__)
 
@@ -188,6 +195,7 @@ def _log_gcode_result(message: str, level: int = logging.INFO) -> str:
 async def polling_loop() -> None:
     global values, data_unavailable_reason
     loop = asyncio.get_running_loop()
+    last_poll_error: str | None = None
     while True:
         poll_started = loop.time()
         if not hardware.connected:
@@ -197,16 +205,30 @@ async def polling_loop() -> None:
             data_unavailable_reason = (
                 "Not connected. Connect to a serial device to view pressure readings."
             )
+            last_poll_error = None
         else:
             try:
                 values = await hardware.read_measurements(config.components)
                 data_unavailable_reason = ""
+                if last_poll_error is not None:
+                    logger.info("Modbus polling recovered")
+                    last_poll_error = None
+            except (ConnectionError, OSError, ModbusIOException) as error:
+                values = {}
+                hardware.signal_values.clear()
+                data_unavailable_reason = f"Pressure read failed: {error}"
+                hardware.status = f"Polling error: {error}"
+                error_message = str(error)
+                if error_message != last_poll_error:
+                    logger.warning("Modbus polling failed: %s", error)
+                    last_poll_error = error_message
             except Exception as error:
                 values = {}
                 hardware.signal_values.clear()
                 data_unavailable_reason = f"Pressure read failed: {error}"
                 hardware.status = f"Polling error: {error}"
-                logger.exception("Modbus polling failed")
+                logger.exception("Unexpected Modbus polling failure")
+                last_poll_error = str(error)
         remaining = config.poll_rate_ms / 1000 - (loop.time() - poll_started)
         await asyncio.sleep(max(0, remaining))
 
@@ -429,11 +451,13 @@ def dashboard() -> None:
                 )
                 log_handler = NiceGuiLogHandler(log_view)
                 root_logger.addHandler(log_handler)
-                log_level_select.on_value_change(
-                    lambda event: log_handler.set_view_level(
-                        LOG_LEVELS[event.value]
-                    )
-                )
+
+                def update_log_level(event: Any) -> None:
+                    level = LOG_LEVELS[event.value]
+                    file_handler.setLevel(level)
+                    log_handler.set_view_level(level)
+
+                log_level_select.on_value_change(update_log_level)
                 ui.context.client.on_disconnect(
                     lambda: root_logger.removeHandler(log_handler)
                 )

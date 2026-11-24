@@ -19,8 +19,8 @@ open the serial connection; configuration is saved locally in `config.json`.
 Each component's config-only `allow_delete` setting defaults to `true`; set it
 to `false` in `config.json` to hide that component's delete control.
 Application logs are written to `logs/inkwell.log`; use the **Log** tab to
-view recent messages and select a minimum severity. Raw Modbus frames are
-recorded at `TRACE` level.
+view recent messages and select a minimum severity for both the view and file.
+Raw Modbus frames are recorded when the selected level is `TRACE`.
 
 ## G-code and remote control
 
