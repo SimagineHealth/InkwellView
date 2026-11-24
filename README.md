@@ -38,10 +38,12 @@ emergency stop.
 
 ## Modbus assumptions
 
-Measurement components are read from input registers. Analog commands are
-written to holding registers and on/off commands to coils. A component's scale
-converts raw register values to displayed engineering units (`value = raw ×
-scale`); analog command values are converted back to raw register values.
+Measurement components are read from input registers. The raw register value
+is multiplied by the component scale to get a signal reading, then the
+component's signal range is mapped linearly to its configured value range for
+display. Analog commands map the configured value back to the signal range and
+divide by scale before writing to holding registers; on/off commands are
+written to coils.
 Confirm these register tables and scaling conventions with the actual device
 manuals before enabling hardware control.
 

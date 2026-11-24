@@ -187,8 +187,8 @@ def gauge_options(title: str, minimum: float, maximum: float) -> dict[str, Any]:
                 "axisTick": {"splitNumber": 1},
                 "progress": {"show": True},
                 "axisLine": {"lineStyle": {"width": 12}},
-                "detail": {"formatter": "{value} psi", "valueAnimation": True},
-                "title": {"show": True, "offsetCenter": [0, "72%"]},
+                "detail": {"formatter": "psi", "valueAnimation": False},
+                "title": {"show": True, "offsetCenter": [0, "90%"]},
                 "data": [],
             }
         ]
@@ -231,32 +231,28 @@ def dashboard() -> None:
         with ui.tab_panels(tabs, value=dashboard_tab).classes("w-full"):
             with ui.tab_panel(dashboard_tab):
                 with ui.row().classes("w-full justify-around items-center"):
-                    system_gauge = ui.echart(
-                        gauge_options("System Pressure", 0, 100)
-                    ).classes("w-80 h-72")
-                    tool_gauge = ui.echart(
-                        gauge_options("Tool Pressure", 0, 100)
-                    ).classes("w-80 h-72")
-                system_readout = ui.label("System pressure: - psi").classes("text-xl")
-                tool_readout = ui.label("Tool pressure: - psi").classes("text-xl")
-                pressure_command = ui.label(f"Command display: {last_command}")
+                    with ui.column().classes("items-center gap-0"):
+                        system_gauge = ui.echart(
+                            gauge_options("psi", 0, 100)
+                        ).classes("w-80 h-72")
+                        system_readout = ui.label().classes("text-2xl -mt-2")
+                        system_readout.set_visibility(False)
+                    with ui.column().classes("items-center gap-0"):
+                        tool_gauge = ui.echart(
+                            gauge_options("psi", 0, 100)
+                        ).classes("w-80 h-72")
+                        tool_readout = ui.label().classes("text-2xl -mt-2")
+                        tool_readout.set_visibility(False)
+                #pressure_command = ui.label(f"Command display: {last_command}")
                 with ui.row().classes("items-center"):
-                    ui.label("Set system pressure")
-                    pressure_knob = ui.knob(
-                        value=setpoint,
-                        min=setpoint_component().minimum,
-                        max=setpoint_component().maximum,
-                        step=0.1,
-                        show_value=True,
-                        on_change=lambda event: submit_pressure(event.value),
-                    ).props('color="primary" size="150px"')
+                    ui.label("Set System Pressure").classes("text-xl")
                     pressure_value = ui.number(
-                        "Setpoint (psi)",
+                        "(psi)",
                         value=setpoint,
                         min=setpoint_component().minimum,
                         max=setpoint_component().maximum,
                         step=0.1,
-                    )
+                    ).classes("text-xl")
                     ui.button("Apply", icon="send", on_click=lambda: submit_pressure(pressure_value.value))
                 ui.separator()
                 with ui.row().classes("w-full items-end"):
@@ -390,9 +386,8 @@ def dashboard() -> None:
             await apply_gcode("M999" if emergency_stopped else "M112")
         except (ValueError, RuntimeError, IOError) as error:
             ui.notify(str(error), type="negative")
-        pressure_knob.set_value(setpoint)
         pressure_value.set_value(setpoint)
-        pressure_command.set_text(f"Command display: {last_command}")
+        #pressure_command.set_text(f"Command display: {last_command}")
         command_feedback.set_text(last_command)
         stop_button.set_text("E-STOP ACTIVE" if emergency_stopped else "E-STOP")
         stop_button.props("color=grey" if emergency_stopped else "color=red")
@@ -403,10 +398,9 @@ def dashboard() -> None:
             return
         try:
             message = await apply_gcode(f"G1 S{float(value):g}")
-            pressure_knob.set_value(setpoint)
             pressure_value.set_value(setpoint)
             command_feedback.set_text(message)
-            pressure_command.set_text(f"Command display: {last_command}")
+            #pressure_command.set_text(f"Command display: {last_command}")
         except (ValueError, RuntimeError, IOError) as error:
             ui.notify(str(error), type="negative")
 
@@ -415,10 +409,9 @@ def dashboard() -> None:
             return
         try:
             message = await apply_gcode(line)
-            pressure_knob.set_value(setpoint)
             pressure_value.set_value(setpoint)
             command_feedback.set_text(message)
-            pressure_command.set_text(f"Command display: {last_command}")
+            #pressure_command.set_text(f"Command display: {last_command}")
             if emergency_stopped:
                 stop_button.set_text("E-STOP ACTIVE")
                 stop_button.props("color=grey")
@@ -507,27 +500,23 @@ def dashboard() -> None:
         system = values.get(system_component.name) if system_component else None
         tool = values.get(tool_component.name) if tool_component else None
         system_gauge.options["series"][0]["data"] = (
-            [{"value": round(system, 2), "name": "System Pressure"}]
+            [{"value": round(system, 1), "name": "System Pressure"}]
             if system is not None
             else []
         )
         tool_gauge.options["series"][0]["data"] = (
-            [{"value": round(tool, 2), "name": "Tool Pressure"}]
+            [{"value": round(tool, 1), "name": "Tool Pressure"}]
             if tool is not None
             else []
         )
         system_gauge.update()
         tool_gauge.update()
-        system_readout.set_text(
-            f"System pressure: {system:.2f} psi"
-            if system is not None
-            else "System pressure: - psi"
-        )
-        tool_readout.set_text(
-            f"Tool pressure: {tool:.2f} psi"
-            if tool is not None
-            else "Tool pressure: - psi"
-        )
+        if system is not None:
+            system_readout.set_text(f"{system:.1f} psi")
+        system_readout.set_visibility(system is not None)
+        if tool is not None:
+            tool_readout.set_text(f"{tool:.1f} psi")
+        tool_readout.set_visibility(tool is not None)
         data_available = system is not None and tool is not None
         if not data_available and not data_unavailable_notified:
             ui.notify(data_unavailable_reason or "Pressure data unavailable.", type="warning")
@@ -535,7 +524,7 @@ def dashboard() -> None:
         elif data_available:
             data_unavailable_notified = False
         status_label.set_text(hardware.status)
-        pressure_command.set_text(f"Command display: {last_command}")
+        #pressure_command.set_text(f"Command display: {last_command}")
         stop_button.set_text("E-STOP ACTIVE" if emergency_stopped else "E-STOP")
         stop_button.props("color=grey" if emergency_stopped else "color=red")
 

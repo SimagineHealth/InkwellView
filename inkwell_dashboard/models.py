@@ -50,6 +50,16 @@ class PneumaticComponent:
     register: int
     scale: float
 
+    def signal_to_value(self, signal_value: float) -> float:
+        signal_range = self.signal_max - self.signal_min
+        value_range = self.maximum - self.minimum
+        return self.minimum + (signal_value - self.signal_min) * value_range / signal_range
+
+    def value_to_signal(self, value: float) -> float:
+        signal_range = self.signal_max - self.signal_min
+        value_range = self.maximum - self.minimum
+        return self.signal_min + (value - self.minimum) * signal_range / value_range
+
     def validate(self) -> None:
         if not self.name.strip():
             raise ValueError("Component name is required.")

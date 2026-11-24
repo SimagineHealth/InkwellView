@@ -11,10 +11,16 @@ class SuccessfulResponse:
         return False
 
 
+class RegisterResponse(SuccessfulResponse):
+    def __init__(self, value):
+        self.registers = [value]
+
+
 class FakeModbusClient:
     def __init__(self):
         self.writes = []
         self.connected = False
+        self.register_value = 3000
 
     async def connect(self):
         self.connected = True
@@ -26,6 +32,9 @@ class FakeModbusClient:
     async def write_register(self, **kwargs):
         self.writes.append(kwargs)
         return SuccessfulResponse()
+
+    async def read_input_registers(self, **kwargs):
+        return RegisterResponse(self.register_value)
 
 
 class HardwareConnectionTests(unittest.TestCase):
@@ -39,6 +48,25 @@ class HardwareConnectionTests(unittest.TestCase):
                 await controller.read_measurements(config.components)
             with self.assertRaisesRegex(ConnectionError, "not connected"):
                 await controller.write_command(config.components[1], 10)
+
+        asyncio.run(exercise())
+
+    def test_measurement_scales_register_then_maps_signal_to_value_range(self):
+        async def exercise():
+            controller = ModbusController()
+            client = FakeModbusClient()
+            client.connected = True
+            controller._client = client
+            component = DashboardConfig().components[0]
+
+            for raw_register, expected_value in (
+                (1000, 0),
+                (3000, 35),
+                (5000, 70),
+            ):
+                client.register_value = raw_register
+                readings = await controller.read_measurements([component])
+                self.assertEqual(readings[component.name], expected_value)
 
         asyncio.run(exercise())
 
@@ -68,6 +96,20 @@ class HardwareConnectionTests(unittest.TestCase):
 
         asyncio.run(exercise())
 
+    def test_analog_command_maps_value_range_to_scaled_signal_register(self):
+        async def exercise():
+            controller = ModbusController()
+            client = FakeModbusClient()
+            client.connected = True
+            controller._client = client
+            component = DashboardConfig().components[1]
+
+            for value, expected_register in ((0, 0), (20, 2500), (40, 5000)):
+                await controller.write_command(component, value)
+                self.assertEqual(client.writes[-1]["value"], expected_register)
+
+        asyncio.run(exercise())
+
     def test_emergency_stop_commands_zero_and_inhibits_outputs_until_reset(self):
         async def exercise():
             controller = ModbusController()
@@ -75,7 +117,6 @@ class HardwareConnectionTests(unittest.TestCase):
             controller._client = client
             client.connected = True
             component = DashboardConfig().components[1]
-            component.minimum = 1
 
             await controller.emergency_stop(component)
             self.assertEqual(client.writes[0]["value"], 0)
@@ -85,7 +126,7 @@ class HardwareConnectionTests(unittest.TestCase):
 
             await controller.clear_emergency_stop()
             await controller.write_command(component, 10)
-            self.assertEqual(client.writes[1]["value"], 10000)
+            self.assertEqual(client.writes[1]["value"], 1250)
 
         asyncio.run(exercise())
 

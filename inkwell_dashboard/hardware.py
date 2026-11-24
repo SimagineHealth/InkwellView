@@ -75,13 +75,15 @@ class ModbusController:
                         address=component.register, count=1, device_id=component.device_id
                     )
                     self._check_response(response, component.name)
-                    readings[component.name] = float(response.bits[0])
+                    signal_value = float(response.bits[0])
+                    readings[component.name] = component.signal_to_value(signal_value)
                 else:
                     response = await client.read_input_registers(
                         address=component.register, count=1, device_id=component.device_id
                     )
                     self._check_response(response, component.name)
-                    readings[component.name] = response.registers[0] * component.scale
+                    signal_value = response.registers[0] * component.scale
+                    readings[component.name] = component.signal_to_value(signal_value)
         self.status = f"Connected to {self._port}"
         return readings
 
@@ -123,7 +125,8 @@ class ModbusController:
                     device_id=component.device_id,
                 )
             else:
-                raw_value = round(value / component.scale)
+                signal_value = component.value_to_signal(value)
+                raw_value = round(signal_value / component.scale)
                 if not 0 <= raw_value <= 65535:
                     raise ValueError("Scaled command does not fit in a Modbus register.")
                 response = await client.write_register(
