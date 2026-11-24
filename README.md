@@ -20,7 +20,10 @@ Each component's config-only `allow_delete` setting defaults to `true`; set it
 to `false` in `config.json` to hide that component's delete control.
 Application logs are written to `logs/inkwell.log`; use the **Log** tab to
 view recent messages and select a minimum severity for both the view and file.
-Raw Modbus frames are recorded when the selected level is `TRACE`.
+The log display can be cleared or paused independently of file logging.
+**Resume live** displays buffered messages and follows new ones; **Scroll to
+latest** returns the view to the newest messages. Raw Modbus frames are
+recorded when the selected level is `TRACE`.
 
 ## G-code and remote control
 

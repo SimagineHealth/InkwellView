@@ -73,15 +73,34 @@ class NiceGuiLogHandler(logging.Handler):
         self.log_element = log_element
         self.view_level = logging.INFO
         self.records: deque[logging.LogRecord] = deque(maxlen=200)
-        self.setFormatter(logging.Formatter(LOG_FORMAT, "%H:%M:%S"))
+        self.paused = False
+        self.setFormatter(
+            logging.Formatter(
+                "%(asctime)s,%(msecs)03d [%(levelname)s] %(name)s: %(message)s",
+                "%H:%M:%S",
+            )
+        )
 
     def emit(self, record: logging.LogRecord) -> None:
         self.records.append(record)
-        if record.levelno >= self.view_level:
+        if not self.paused and record.levelno >= self.view_level:
             self._push(record)
 
     def set_view_level(self, level: int) -> None:
         self.view_level = level
+        self._render_records()
+
+    def clear_display(self) -> None:
+        self.records.clear()
+        self.log_element.clear()
+
+    def set_paused(self, paused: bool) -> None:
+        was_paused = self.paused
+        self.paused = paused
+        if was_paused and not paused:
+            self._render_records()
+
+    def _render_records(self) -> None:
         self.log_element.clear()
         for record in self.records:
             if record.levelno >= self.view_level:
@@ -451,6 +470,46 @@ def dashboard() -> None:
                 )
                 log_handler = NiceGuiLogHandler(log_view)
                 root_logger.addHandler(log_handler)
+
+                async def scroll_log_to_latest() -> None:
+                    await ui.run_javascript(
+                        f"""
+                        const log = getElement({log_view.id});
+                        if (log?.$refs?.qRef) {{
+                            const scrollArea = log.$refs.qRef;
+                            scrollArea.setScrollPosition(
+                                'vertical',
+                                scrollArea.getScrollTarget().scrollHeight
+                            );
+                        }}
+                        """
+                    )
+
+                async def toggle_log_pause() -> None:
+                    paused = not log_handler.paused
+                    log_handler.set_paused(paused)
+                    log_pause_button.set_text(
+                        "Resume live" if paused else "Pause live"
+                    )
+                    if not paused:
+                        await scroll_log_to_latest()
+
+                with ui.row().classes("items-center"):
+                    ui.button(
+                        "Clear display",
+                        icon="delete_sweep",
+                        on_click=log_handler.clear_display,
+                    )
+                    log_pause_button = ui.button(
+                        "Pause live",
+                        icon="pause",
+                        on_click=toggle_log_pause,
+                    )
+                    ui.button(
+                        "Scroll to latest",
+                        icon="vertical_align_bottom",
+                        on_click=scroll_log_to_latest,
+                    )
 
                 def update_log_level(event: Any) -> None:
                     level = LOG_LEVELS[event.value]
