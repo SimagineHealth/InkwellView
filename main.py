@@ -367,6 +367,32 @@ def dashboard() -> None:
                 def render_components() -> None:
                     for component in config.components:
                         with ui.expansion(component.name, icon="settings").classes("w-full"):
+                            with ui.row().classes("w-full justify-end"):
+                                with ui.dialog() as delete_dialog, ui.card():
+                                    ui.label("Delete this component?")
+                                    ui.label(
+                                        "This removes it from the current configuration. "
+                                        "Save components to persist the change."
+                                    )
+                                    with ui.row().classes("justify-end"):
+                                        ui.button(
+                                            "Cancel",
+                                            on_click=delete_dialog.close,
+                                        )
+                                        ui.button(
+                                            "Delete",
+                                            color="negative",
+                                            icon="delete",
+                                            on_click=lambda item=component, dialog=delete_dialog: delete_component(
+                                                item, dialog
+                                            ),
+                                        )
+                                ui.button(
+                                    "Delete component",
+                                    icon="delete",
+                                    color="negative",
+                                    on_click=delete_dialog.open,
+                                )
                             with ui.grid(columns=3).classes("w-full"):
                                 ui.input("Name").bind_value(component, "name")
                                 ui.input("Model").bind_value(component, "model")
@@ -512,6 +538,34 @@ def dashboard() -> None:
             )
         )
         render_components.refresh()
+
+    def delete_component(component: PneumaticComponent, dialog) -> None:
+        remaining_commands = [
+            item
+            for item in config.components
+            if item is not component
+            and item.role == "Command"
+            and item.value_type == "analog"
+        ]
+        if not remaining_commands:
+            dialog.close()
+            ui.notify(
+                "At least one analog command component must remain.",
+                type="negative",
+            )
+            return
+
+        dialog.close()
+        config.components[:] = [
+            item for item in config.components if item is not component
+        ]
+        values.pop(component.name, None)
+        hardware.signal_values.pop(component.name, None)
+        render_components.refresh()
+        render_command_controls.refresh()
+        component_feedback.set_text(
+            "Component removed. Save components to persist the change."
+        )
 
     def save_components() -> None:
         try:
