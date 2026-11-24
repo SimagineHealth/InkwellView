@@ -18,6 +18,9 @@ used port is preselected and available ports are listed. Press **Connect** to
 open the serial connection; configuration is saved locally in `config.json`.
 Each component's config-only `allow_delete` setting defaults to `true`; set it
 to `false` in `config.json` to hide that component's delete control.
+Application logs are written to `logs/inkwell.log`; use the **Log** tab to
+view recent messages and select a minimum severity. Raw Modbus frames are
+recorded at `TRACE` level.
 
 ## G-code and remote control
 

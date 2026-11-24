@@ -9,7 +9,20 @@ from pymodbus.client import AsyncModbusSerialClient
 
 from .models import PneumaticComponent, SerialSettings
 
+TRACE_LEVEL = 5
+logging.addLevelName(TRACE_LEVEL, "TRACE")
+
 logger = logging.getLogger(__name__)
+modbus_frame_logger = logging.getLogger(f"{__name__}.modbus_frames")
+modbus_frame_logger.setLevel(TRACE_LEVEL)
+
+
+def trace_modbus_packet(sending: bool, packet: bytes) -> bytes:
+    direction = "TX" if sending else "RX"
+    modbus_frame_logger.log(
+        TRACE_LEVEL, "Modbus %s raw frame: %s", direction, packet.hex(" ").upper()
+    )
+    return packet
 
 
 class ModbusController:
@@ -38,6 +51,7 @@ class ModbusController:
             parity=settings.parity,
             stopbits=settings.stopbits,
             timeout=settings.timeout,
+            trace_packet=trace_modbus_packet,
         )
         try:
             if not await client.connect():

@@ -2,7 +2,7 @@ import asyncio
 import unittest
 from unittest.mock import patch
 
-from inkwell_dashboard.hardware import ModbusController
+from inkwell_dashboard.hardware import ModbusController, TRACE_LEVEL
 from inkwell_dashboard.models import DashboardConfig, SerialSettings
 
 
@@ -87,6 +87,30 @@ class HardwareConnectionTests(unittest.TestCase):
             client_factory.assert_called_once()
             self.assertTrue(controller.connected)
             self.assertEqual(controller.status, "Connected to COM_TEST")
+            await controller.close()
+
+        asyncio.run(exercise())
+
+    def test_raw_modbus_packets_are_logged_at_trace_level(self):
+        async def exercise():
+            controller = ModbusController()
+            client = FakeModbusClient()
+            with patch(
+                "inkwell_dashboard.hardware.AsyncModbusSerialClient",
+                return_value=client,
+            ) as client_factory:
+                await controller.connect(SerialSettings(port="COM_TEST"))
+
+            trace_packet = client_factory.call_args.kwargs["trace_packet"]
+            packet = b"\x01\x03\x00\x00"
+            with self.assertLogs(
+                "inkwell_dashboard.hardware.modbus_frames",
+                level=TRACE_LEVEL,
+            ) as captured:
+                self.assertEqual(trace_packet(True, packet), packet)
+
+            self.assertIn("TRACE", captured.output[0])
+            self.assertIn("Modbus TX raw frame: 01 03 00 00", captured.output[0])
             await controller.close()
 
         asyncio.run(exercise())

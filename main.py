@@ -3,29 +3,102 @@
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 import hmac
 import logging
 import os
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Any
 
 from fastapi import WebSocket, WebSocketDisconnect
 from nicegui import app, ui
+from nicegui.elements.log import Log
 from serial.tools import list_ports
 
 from inkwell_dashboard.gcode import parse_gcode, parse_gcode_program
-from inkwell_dashboard.hardware import ModbusController
+from inkwell_dashboard.hardware import ModbusController, TRACE_LEVEL
 from inkwell_dashboard.models import (
     DashboardConfig,
     PneumaticComponent,
     SerialSettings,
 )
 
-logging.basicConfig(level=logging.INFO)
-logger = logging.getLogger(__name__)
-
 ROOT = Path(__file__).resolve().parent
 CONFIG_PATH = ROOT / "config.json"
+LOG_PATH = ROOT / "logs" / "inkwell.log"
+LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
+
+LOG_FORMAT = "%(asctime)s [%(levelname)s] %(name)s: %(message)s"
+log_formatter = logging.Formatter(LOG_FORMAT)
+root_logger = logging.getLogger()
+root_logger.setLevel(logging.INFO)
+if not any(
+    isinstance(handler, logging.StreamHandler)
+    and not isinstance(handler, logging.FileHandler)
+    for handler in root_logger.handlers
+):
+    console_handler = logging.StreamHandler()
+    console_handler.setLevel(logging.INFO)
+    console_handler.setFormatter(log_formatter)
+    root_logger.addHandler(console_handler)
+if not any(
+    isinstance(handler, RotatingFileHandler)
+    and Path(handler.baseFilename) == LOG_PATH
+    for handler in root_logger.handlers
+):
+    file_handler = RotatingFileHandler(
+        LOG_PATH,
+        maxBytes=5 * 1024 * 1024,
+        backupCount=3,
+        encoding="utf-8",
+    )
+    file_handler.setLevel(TRACE_LEVEL)
+    file_handler.setFormatter(log_formatter)
+    root_logger.addHandler(file_handler)
+
+logger = logging.getLogger(__name__)
+
+
+class NiceGuiLogHandler(logging.Handler):
+    def __init__(self, log_element: Log) -> None:
+        super().__init__(level=TRACE_LEVEL)
+        self.log_element = log_element
+        self.view_level = logging.INFO
+        self.records: deque[logging.LogRecord] = deque(maxlen=200)
+        self.setFormatter(logging.Formatter(LOG_FORMAT, "%H:%M:%S"))
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.records.append(record)
+        if record.levelno >= self.view_level:
+            self._push(record)
+
+    def set_view_level(self, level: int) -> None:
+        self.view_level = level
+        self.log_element.clear()
+        for record in self.records:
+            if record.levelno >= self.view_level:
+                self._push(record)
+
+    def _push(self, record: logging.LogRecord) -> None:
+        if record.levelno >= logging.ERROR:
+            color = "text-red-400"
+        elif record.levelno >= logging.WARNING:
+            color = "text-amber-700"
+        else:
+            color = "text-blue-800"
+        self.log_element.push(self.format(record), classes=color)
+
+
+LOG_LEVELS = {
+    "TRACE": TRACE_LEVEL,
+    "DEBUG": logging.DEBUG,
+    "INFO": logging.INFO,
+    "WARNING": logging.WARNING,
+    "ERROR": logging.ERROR,
+    "CRITICAL": logging.CRITICAL,
+}
+
 config = DashboardConfig.load(CONFIG_PATH)
 hardware = ModbusController()
 values: dict[str, float] = {}
@@ -86,17 +159,17 @@ async def apply_gcode(line: str) -> str:
             logger.exception("Emergency stop could not command zero pressure")
             raise
         last_command = "M112 — software emergency stop latched; pressure setpoint commanded to 0"
-        return last_command
+        return _log_gcode_result(last_command, logging.WARNING)
     if command.action == "reset_estop":
         await hardware.clear_emergency_stop()
         emergency_stopped = False
         last_command = "M999 — software emergency stop cleared"
-        return last_command
+        return _log_gcode_result(last_command)
     if command.action == "dwell":
         assert command.duration_ms is not None
         await asyncio.sleep(command.duration_ms / 1000)
         last_command = f"Paused for {command.duration_ms:g} ms"
-        return last_command
+        return _log_gcode_result(last_command)
     if emergency_stopped:
         raise RuntimeError("Software emergency stop is active; clear it with M999.")
     component = setpoint_component()
@@ -104,7 +177,12 @@ async def apply_gcode(line: str) -> str:
     await hardware.write_command(component, command.pressure)
     setpoint = command.pressure
     last_command = line.strip()
-    return f"Set pressure to {setpoint:g} {component.units}"
+    return _log_gcode_result(f"Set pressure to {setpoint:g} {component.units}")
+
+
+def _log_gcode_result(message: str, level: int = logging.INFO) -> str:
+    logger.log(level, "G-code result: %s", message)
+    return message
 
 
 async def polling_loop() -> None:
@@ -244,6 +322,7 @@ def dashboard() -> None:
     ) as navigation_drawer:
         with ui.tabs().props("vertical").classes("w-64") as tabs:
             dashboard_tab = ui.tab("dashboard", label="Control", icon="speed")
+            log_tab = ui.tab("log", label="Log", icon="receipt_long")
             serial_tab = ui.tab("serial", label="Modbus / Serial", icon="settings")
             component_tab = ui.tab("components", label="Pneumatics Setup", icon="tune")
 
@@ -336,6 +415,28 @@ def dashboard() -> None:
                         command_feedback = ui.label(last_command).classes(
                             "text-sm whitespace-pre-line"
                         )
+
+            with ui.tab_panel(log_tab):
+                ui.label("Application log").classes("text-xl font-bold")
+                with ui.row().classes("items-center"):
+                    log_level_select = ui.select(
+                        list(LOG_LEVELS),
+                        value="INFO",
+                        label="Show this level and above",
+                    )
+                log_view = ui.log(max_lines=200).classes(
+                    "w-full h-96 bg-white font-mono text-sm p-3 rounded border"
+                )
+                log_handler = NiceGuiLogHandler(log_view)
+                root_logger.addHandler(log_handler)
+                log_level_select.on_value_change(
+                    lambda event: log_handler.set_view_level(
+                        LOG_LEVELS[event.value]
+                    )
+                )
+                ui.context.client.on_disconnect(
+                    lambda: root_logger.removeHandler(log_handler)
+                )
 
             with ui.tab_panel(serial_tab):
                 ui.label("Serial connection").classes("text-xl font-bold")
@@ -704,5 +805,5 @@ if __name__ in {"__main__", "__mp_main__"}:
         title="Inkwell Control Dashboard",
         host=os.getenv("INKWELL_HOST", "127.0.0.1"),
         port=int(os.getenv("INKWELL_PORT", "8080")),
-        reload=True,
+        reload=False,
     )
