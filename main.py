@@ -473,7 +473,11 @@ def dashboard() -> None:
                     with_input=True,
                 ).classes("w-80")
                 with ui.row():
-                    baud_input = ui.number("Baud rate", value=config.serial.baudrate, min=1)
+                    baud_input = ui.select(
+                        [9600, 19200, 38400, 57600, 115200, 128000, 256000],
+                        value=config.serial.baudrate,
+                        label="Baud rate",
+                    )
                     bits_select = ui.select(
                         [5, 6, 7, 8], value=config.serial.bytesize, label="Data bits"
                     )
