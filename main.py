@@ -222,16 +222,27 @@ def dashboard() -> None:
             ui.notify(str(error), type="negative")
 
     with ui.header().classes("items-center justify-between bg-slate-900 text-white"):
-        ui.label("INKWELL  /  CONTROL").classes("text-lg font-bold tracking-wide")
+        with ui.row().classes("items-center gap-2"):
+            navigation_button = ui.button(
+                icon="menu",
+                on_click=lambda: navigation_drawer.toggle(),
+            ).props("flat round").tooltip("Toggle navigation")
+            ui.label("INKWELL  /  CONTROL").classes(
+                "text-lg font-bold tracking-wide"
+            )
         stop_button = ui.button(
             "E-STOP", icon="warning", color="red", on_click=lambda: toggle_estop()
         ).props("unelevated")
 
-    with ui.row().classes("w-full items-start no-wrap"):
-        with ui.tabs().props("vertical").classes("w-56 shrink-0") as tabs:
+    with ui.left_drawer(value=True, bordered=True).classes(
+        "bg-white"
+    ) as navigation_drawer:
+        with ui.tabs().props("vertical").classes("w-64") as tabs:
             dashboard_tab = ui.tab("dashboard", label="Data Dashboard", icon="speed")
             serial_tab = ui.tab("serial", label="Modbus / Serial Setup", icon="settings")
             component_tab = ui.tab("components", label="Pneumatics Setup", icon="tune")
+
+    with ui.row().classes("w-full items-start"):
         with ui.tab_panels(tabs, value=dashboard_tab).classes("w-full"):
             with ui.tab_panel(dashboard_tab):
                 with ui.row().classes("w-full justify-around items-center"):
