@@ -37,3 +37,24 @@ def parse_gcode(line: str) -> GCodeCommand:
     if len(words) != 2 or words[1][0] not in ("S", "P"):
         raise ValueError("G0/G1 requires exactly one S<psi> or P<psi> value.")
     return GCodeCommand("set_pressure", float(words[1][1]))
+
+
+def parse_gcode_program(program: str) -> list[tuple[int, str, GCodeCommand]]:
+    lines = [
+        (line_number, line.strip())
+        for line_number, line in enumerate(program.splitlines(), start=1)
+        if line.strip()
+    ]
+    if not lines:
+        raise ValueError("Enter at least one G-code command.")
+    if len(lines) > 5:
+        raise ValueError("Enter no more than five G-code commands.")
+
+    commands = []
+    for line_number, line in lines:
+        try:
+            command = parse_gcode(line)
+        except ValueError as error:
+            raise ValueError(f"Line {line_number}: {error}") from error
+        commands.append((line_number, line, command))
+    return commands

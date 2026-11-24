@@ -13,7 +13,7 @@ from fastapi import WebSocket, WebSocketDisconnect
 from nicegui import app, ui
 from serial.tools import list_ports
 
-from inkwell_dashboard.gcode import parse_gcode
+from inkwell_dashboard.gcode import parse_gcode, parse_gcode_program
 from inkwell_dashboard.hardware import ModbusController
 from inkwell_dashboard.models import (
     DashboardConfig,
@@ -258,67 +258,79 @@ def dashboard() -> None:
                         ).classes("w-80 h-72")
                         tool_readout = ui.label().classes("text-2xl -mt-2")
                         tool_readout.set_visibility(False)
-                #pressure_command = ui.label(f"Command display: {last_command}")
-                with ui.row().classes("items-center"):
-                    ui.label("Set System Pressure").classes("text-xl")
-                    pressure_value = ui.number(
-                        "(psi)",
-                        value=setpoint,
-                        min=setpoint_component().minimum,
-                        max=setpoint_component().maximum,
-                        step=0.1,
-                    ).classes("text-xl")
-                    ui.button("Apply", icon="send", on_click=lambda: submit_pressure(pressure_value.value))
-                ui.separator()
-                with ui.row().classes("w-full items-end"):
-                    gcode_input = ui.input(
-                        "G-code", placeholder="G1 S12.5 or M112"
-                    ).classes("w-96")
-                    ui.button(
-                        "Run command",
-                        icon="play_arrow",
-                        on_click=lambda: submit_gcode(gcode_input.value),
-                    )
-                command_feedback = ui.label(last_command).classes("text-sm")
-                ui.separator()
-                #ui.label("Additional command outputs").classes("text-lg font-bold")
-
-                @ui.refreshable
-                def render_command_controls() -> None:
-                    pressure_component = setpoint_component()
-                    other_commands = [
-                        component
-                        for component in config.components
-                        if component.role == "Command" and component is not pressure_component
-                    ]
-                    if not other_commands:
-                        #ui.label("Add command components in Pneumatics Setup.")
-                        pass
-                    for component in other_commands:
+                with ui.tabs().classes("w-full") as command_tabs:
+                    pressure_tab = ui.tab("System Control", icon="tune")
+                    gcode_tab = ui.tab("G-code", icon="code")
+                with ui.tab_panels(command_tabs, value=pressure_tab).classes("w-full"):
+                    with ui.tab_panel(pressure_tab):
                         with ui.row().classes("items-center"):
-                            ui.label(component.name)
-                            if component.value_type == "on/off":
-                                ui.switch(
-                                    value=False,
-                                    on_change=lambda event, item=component: send_component_command(
-                                        item, float(event.value)
-                                    ),
-                                )
-                            else:
-                                value_input = ui.number(
-                                    component.units or "Value",
-                                    value=component.minimum,
-                                    min=component.minimum,
-                                    max=component.maximum,
-                                )
-                                ui.button(
-                                    "Apply",
-                                    on_click=lambda item=component, control=value_input: send_component_command(
-                                        item, float(control.value)
-                                    ),
-                                )
+                            ui.label("Set System Pressure").classes("text-xl")
+                            ui.label("[psi]").classes("text-xl")
+                            pressure_value = ui.number(
+                                value=setpoint,
+                                min=setpoint_component().minimum,
+                                max=setpoint_component().maximum,
+                                step=1.0,
+                            ).classes("text-xl")
+                            ui.button(
+                                "Apply",
+                                icon="send",
+                                on_click=lambda: submit_pressure(pressure_value.value),
+                            )
 
-                render_command_controls()
+                        @ui.refreshable
+                        def render_command_controls() -> None:
+                            pressure_component = setpoint_component()
+                            other_commands = [
+                                component
+                                for component in config.components
+                                if component.role == "Command"
+                                and component is not pressure_component
+                            ]
+                            if not other_commands:
+                                #ui.label("Add command components in Pneumatics Setup.")
+                                pass
+                            for component in other_commands:
+                                with ui.row().classes("items-center"):
+                                    ui.label(component.name).classes("text-xl")
+                                    if component.value_type == "on/off":
+                                        ui.switch(
+                                            value=False,
+                                            on_change=lambda event, item=component: send_component_command(
+                                                item, float(event.value)
+                                            ),
+                                        )
+                                    else:
+                                        ui.label(("[", component.units, "]") or "").classes("text-xl")
+                                        value_input = ui.number(
+                                            value=component.minimum,
+                                            min=component.minimum,
+                                            max=component.maximum,
+                                        ).classes("text-xl")
+                                        ui.button(
+                                            "Apply",
+                                            icon="send",
+                                            on_click=lambda item=component, control=value_input: send_component_command(
+                                                item, float(control.value)
+                                            ),
+                                        )
+                        render_command_controls()
+                        ui.separator()
+                        pressure_feedback = ui.label().classes("text-sm")
+                                                
+                    with ui.tab_panel(gcode_tab):
+                        gcode_input = ui.textarea(
+                            "G-code",
+                            placeholder="G1 S12.5\nM112",
+                        ).props("rows=5").classes("w-full")
+                        ui.button(
+                            "Run commands",
+                            icon="play_arrow",
+                            on_click=lambda: submit_gcode(gcode_input.value),
+                        )
+                        command_feedback = ui.label(last_command).classes(
+                            "text-sm whitespace-pre-line"
+                        )
 
             with ui.tab_panel(serial_tab):
                 ui.label("Serial connection").classes("text-xl font-bold")
@@ -462,25 +474,35 @@ def dashboard() -> None:
         try:
             message = await apply_gcode(f"G1 S{float(value):g}")
             pressure_value.set_value(setpoint)
-            command_feedback.set_text(message)
+            pressure_feedback.set_text(message)
             #pressure_command.set_text(f"Command display: {last_command}")
         except (ValueError, RuntimeError, IOError) as error:
+            pressure_feedback.set_text(str(error))
             ui.notify(str(error), type="negative")
 
-    async def submit_gcode(line: str | None) -> None:
-        if not line:
-            return
+    async def submit_gcode(program: str | None) -> None:
         try:
-            message = await apply_gcode(line)
-            pressure_value.set_value(setpoint)
-            command_feedback.set_text(message)
-            #pressure_command.set_text(f"Command display: {last_command}")
-            if emergency_stopped:
-                stop_button.set_text("E-STOP ACTIVE")
-                stop_button.props("color=grey")
+            commands = parse_gcode_program(program or "")
         except (ValueError, RuntimeError, IOError) as error:
             command_feedback.set_text(str(error))
             ui.notify(str(error), type="negative")
+            return
+
+        results = []
+        for line_number, line, _ in commands:
+            try:
+                message = await apply_gcode(line)
+            except (ValueError, RuntimeError, IOError) as error:
+                results.append(f"Line {line_number} failed: {error}")
+                command_feedback.set_text("\n".join(results))
+                ui.notify(str(error), type="negative")
+                return
+
+            results.append(f"Line {line_number}: {message}")
+            pressure_value.set_value(setpoint)
+            stop_button.set_text("E-STOP ACTIVE" if emergency_stopped else "E-STOP")
+            stop_button.props("color=grey" if emergency_stopped else "color=red")
+        command_feedback.set_text("\n".join(results))
 
     async def connect_serial() -> None:
         global values, data_unavailable_reason
