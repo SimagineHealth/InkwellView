@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 import re
 
 
@@ -13,6 +14,7 @@ _WORD = re.compile(r"([A-Z])\s*(-?\d+(?:\.\d+)?)", re.IGNORECASE)
 class GCodeCommand:
     action: str
     pressure: float | None = None
+    duration_ms: float | None = None
 
 
 def parse_gcode(line: str) -> GCodeCommand:
@@ -32,8 +34,15 @@ def parse_gcode(line: str) -> GCodeCommand:
         return GCodeCommand("estop")
     if code == "999" and command_letter == "M" and len(words) == 1:
         return GCodeCommand("reset_estop")
+    if command_letter == "G" and code == "4":
+        if len(words) != 2 or words[1][0] != "P":
+            raise ValueError("G4 requires exactly one P<duration_ms> value.")
+        duration_ms = float(words[1][1])
+        if not math.isfinite(duration_ms) or duration_ms < 0:
+            raise ValueError("G4 dwell duration must be a finite, non-negative number of milliseconds.")
+        return GCodeCommand("dwell", duration_ms=duration_ms)
     if command_letter != "G" or code not in ("0", "00", "1", "01"):
-        raise ValueError("Supported commands are G0/G1 S<psi>, M112, and M999.")
+        raise ValueError("Supported commands are G0/G1 S<psi>, G4 P<milliseconds>, M112, and M999.")
     if len(words) != 2 or words[1][0] not in ("S", "P"):
         raise ValueError("G0/G1 requires exactly one S<psi> or P<psi> value.")
     return GCodeCommand("set_pressure", float(words[1][1]))

@@ -92,6 +92,11 @@ async def apply_gcode(line: str) -> str:
         emergency_stopped = False
         last_command = "M999 — software emergency stop cleared"
         return last_command
+    if command.action == "dwell":
+        assert command.duration_ms is not None
+        await asyncio.sleep(command.duration_ms / 1000)
+        last_command = f"Paused for {command.duration_ms:g} ms"
+        return last_command
     if emergency_stopped:
         raise RuntimeError("Software emergency stop is active; clear it with M999.")
     component = setpoint_component()
@@ -499,6 +504,7 @@ def dashboard() -> None:
                 return
 
             results.append(f"Line {line_number}: {message}")
+            command_feedback.set_text("\n".join(results))
             pressure_value.set_value(setpoint)
             stop_button.set_text("E-STOP ACTIVE" if emergency_stopped else "E-STOP")
             stop_button.props("color=grey" if emergency_stopped else "color=red")
