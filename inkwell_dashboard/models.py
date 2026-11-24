@@ -50,6 +50,7 @@ class PneumaticComponent:
     register: int
     scale: float
     signal_units: str = ""
+    allow_delete: bool = True
 
     def signal_to_value(self, signal_value: float) -> float:
         signal_range = self.signal_max - self.signal_min
@@ -82,6 +83,8 @@ class PneumaticComponent:
             raise ValueError("Register address must be between 0 and 65535.")
         if self.scale <= 0:
             raise ValueError("Scale must be greater than zero.")
+        if not isinstance(self.allow_delete, bool):
+            raise ValueError("Component allow_delete setting must be true or false.")
         numeric_values = (
             self.minimum,
             self.maximum,

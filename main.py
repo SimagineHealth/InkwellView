@@ -243,8 +243,8 @@ def dashboard() -> None:
         "bg-white"
     ) as navigation_drawer:
         with ui.tabs().props("vertical").classes("w-64") as tabs:
-            dashboard_tab = ui.tab("dashboard", label="Data Dashboard", icon="speed")
-            serial_tab = ui.tab("serial", label="Modbus / Serial Setup", icon="settings")
+            dashboard_tab = ui.tab("dashboard", label="Control", icon="speed")
+            serial_tab = ui.tab("serial", label="Modbus / Serial", icon="settings")
             component_tab = ui.tab("components", label="Pneumatics Setup", icon="tune")
 
     with ui.row().classes("w-full items-start"):
@@ -395,32 +395,33 @@ def dashboard() -> None:
                 def render_components() -> None:
                     for component in config.components:
                         with ui.expansion(component.name, icon="settings").classes("w-full"):
-                            with ui.row().classes("w-full justify-end"):
-                                with ui.dialog() as delete_dialog, ui.card():
-                                    ui.label("Delete this component?")
-                                    ui.label(
-                                        "This removes it from the current configuration. "
-                                        "Save components to persist the change."
+                            if component.allow_delete:
+                                with ui.row().classes("w-full justify-end"):
+                                    with ui.dialog() as delete_dialog, ui.card():
+                                        ui.label("Delete this component?")
+                                        ui.label(
+                                            "This removes it from the current configuration. "
+                                            "Save components to persist the change."
+                                        )
+                                        with ui.row().classes("justify-end"):
+                                            ui.button(
+                                                "Cancel",
+                                                on_click=delete_dialog.close,
+                                            )
+                                            ui.button(
+                                                "Delete",
+                                                color="negative",
+                                                icon="delete",
+                                                on_click=lambda item=component, dialog=delete_dialog: delete_component(
+                                                    item, dialog
+                                                ),
+                                            )
+                                    ui.button(
+                                        "Delete component",
+                                        icon="delete",
+                                        color="negative",
+                                        on_click=delete_dialog.open,
                                     )
-                                    with ui.row().classes("justify-end"):
-                                        ui.button(
-                                            "Cancel",
-                                            on_click=delete_dialog.close,
-                                        )
-                                        ui.button(
-                                            "Delete",
-                                            color="negative",
-                                            icon="delete",
-                                            on_click=lambda item=component, dialog=delete_dialog: delete_component(
-                                                item, dialog
-                                            ),
-                                        )
-                                ui.button(
-                                    "Delete component",
-                                    icon="delete",
-                                    color="negative",
-                                    on_click=delete_dialog.open,
-                                )
                             with ui.grid(columns=3).classes("w-full"):
                                 ui.input("Name").bind_value(component, "name")
                                 ui.input("Model").bind_value(component, "model")
@@ -579,6 +580,14 @@ def dashboard() -> None:
         render_components.refresh()
 
     def delete_component(component: PneumaticComponent, dialog) -> None:
+        if not component.allow_delete:
+            dialog.close()
+            ui.notify(
+                "Deleting this component is disabled in configuration.",
+                type="negative",
+            )
+            return
+
         remaining_commands = [
             item
             for item in config.components
@@ -695,5 +704,5 @@ if __name__ in {"__main__", "__mp_main__"}:
         title="Inkwell Control Dashboard",
         host=os.getenv("INKWELL_HOST", "127.0.0.1"),
         port=int(os.getenv("INKWELL_PORT", "8080")),
-        reload=False,
+        reload=True,
     )

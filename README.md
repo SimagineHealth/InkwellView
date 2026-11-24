@@ -16,6 +16,8 @@ Open <http://127.0.0.1:8080>. The dashboard starts disconnected and displays
 `-` for unavailable pressure readings. In **Modbus / Serial Setup**, the last
 used port is preselected and available ports are listed. Press **Connect** to
 open the serial connection; configuration is saved locally in `config.json`.
+Each component's config-only `allow_delete` setting defaults to `true`; set it
+to `false` in `config.json` to hide that component's delete control.
 
 ## G-code and remote control
 
