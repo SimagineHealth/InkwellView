@@ -43,7 +43,9 @@ is multiplied by the component scale to get a signal reading, then the
 component's signal range is mapped linearly to its configured value range for
 display. Analog commands map the configured value back to the signal range and
 divide by scale before writing to holding registers; on/off commands are
-written to coils.
+written to coils. Component settings include signal units. The Modbus setup tab
+lets users enable signal-value readouts and set the polling interval in
+milliseconds.
 Confirm these register tables and scaling conventions with the actual device
 manuals before enabling hardware control.
 

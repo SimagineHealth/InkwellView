@@ -18,6 +18,7 @@ class ModbusController:
         self._port = ""
         self._outputs_inhibited = False
         self._io_lock = asyncio.Lock()
+        self.signal_values: dict[str, float] = {}
         self.status = "Not connected"
 
     @property
@@ -55,6 +56,7 @@ class ModbusController:
             client = self._client
             self._client = None
             self._port = ""
+            self.signal_values.clear()
             if client is not None:
                 await client.close()
             self.status = "Not connected"
@@ -63,6 +65,7 @@ class ModbusController:
         self, components: list[PneumaticComponent]
     ) -> dict[str, float]:
         readings: dict[str, float] = {}
+        signal_values: dict[str, float] = {}
         async with self._io_lock:
             client = self._client
             if client is None:
@@ -76,14 +79,18 @@ class ModbusController:
                     )
                     self._check_response(response, component.name)
                     signal_value = float(response.bits[0])
-                    readings[component.name] = component.signal_to_value(signal_value)
+                    value = component.signal_to_value(signal_value)
                 else:
                     response = await client.read_input_registers(
                         address=component.register, count=1, device_id=component.device_id
                     )
                     self._check_response(response, component.name)
-                    signal_value = response.registers[0] * component.scale
-                    readings[component.name] = component.signal_to_value(signal_value)
+                    raw_value = response.registers[0]
+                    signal_value = raw_value * component.scale
+                    value = component.signal_to_value(signal_value)
+                readings[component.name] = value
+                signal_values[component.name] = signal_value
+        self.signal_values = signal_values
         self.status = f"Connected to {self._port}"
         return readings
 

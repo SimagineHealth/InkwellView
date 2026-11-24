@@ -67,6 +67,10 @@ class HardwareConnectionTests(unittest.TestCase):
                 client.register_value = raw_register
                 readings = await controller.read_measurements([component])
                 self.assertEqual(readings[component.name], expected_value)
+                self.assertEqual(
+                    controller.signal_values[component.name],
+                    raw_register * component.scale,
+                )
 
         asyncio.run(exercise())
 

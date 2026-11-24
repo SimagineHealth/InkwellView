@@ -49,6 +49,7 @@ class PneumaticComponent:
     pin: str
     register: int
     scale: float
+    signal_units: str = ""
 
     def signal_to_value(self, signal_value: float) -> float:
         signal_range = self.signal_max - self.signal_min
@@ -108,6 +109,7 @@ def default_components() -> list[PneumaticComponent]:
             pin="AI1+",
             register=0,
             scale=0.001,
+            signal_units="V",
         ),
         PneumaticComponent(
             name="Extrusion Pressure Setpoint",
@@ -123,6 +125,7 @@ def default_components() -> list[PneumaticComponent]:
             pin="AO1",
             register=0,
             scale=0.001,
+            signal_units="V",
         ),
         PneumaticComponent(
             name="Tool Pressure",
@@ -138,6 +141,7 @@ def default_components() -> list[PneumaticComponent]:
             pin="AO1",
             register=1,
             scale=0.001,
+            signal_units="V",
         ),
     ]
 
@@ -146,9 +150,21 @@ def default_components() -> list[PneumaticComponent]:
 class DashboardConfig:
     serial: SerialSettings = field(default_factory=SerialSettings)
     components: list[PneumaticComponent] = field(default_factory=default_components)
+    poll_rate_ms: int = 1000
+    show_signal_readouts: bool = False
 
     def validate(self) -> None:
         self.serial.validate()
+        if (
+            isinstance(self.poll_rate_ms, bool)
+            or not isinstance(self.poll_rate_ms, (int, float))
+            or not math.isfinite(self.poll_rate_ms)
+            or not float(self.poll_rate_ms).is_integer()
+            or self.poll_rate_ms < 100
+        ):
+            raise ValueError("Poll rate must be an integer of at least 100 milliseconds.")
+        if not isinstance(self.show_signal_readouts, bool):
+            raise ValueError("Signal readout setting must be enabled or disabled.")
         for component in self.components:
             component.validate()
         commands = [
@@ -166,11 +182,22 @@ class DashboardConfig:
         serial_settings = payload.get("serial", {}).copy()
         serial_settings.pop("enabled", None)
         serial = SerialSettings(**serial_settings)
-        components = [
-            PneumaticComponent(**item)
-            for item in payload.get("components", [asdict(c) for c in default_components()])
-        ]
-        config = cls(serial=serial, components=components)
+        components = []
+        for item in payload.get(
+            "components", [asdict(c) for c in default_components()]
+        ):
+            component_settings = item.copy()
+            component_settings.setdefault(
+                "signal_units",
+                "V" if component_settings.get("value_type") == "analog" else "",
+            )
+            components.append(PneumaticComponent(**component_settings))
+        config = cls(
+            serial=serial,
+            components=components,
+            poll_rate_ms=payload.get("poll_rate_ms", 1000),
+            show_signal_readouts=payload.get("show_signal_readouts", False),
+        )
         config.validate()
         return config
 

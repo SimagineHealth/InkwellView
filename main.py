@@ -104,9 +104,12 @@ async def apply_gcode(line: str) -> str:
 
 async def polling_loop() -> None:
     global values, data_unavailable_reason
+    loop = asyncio.get_running_loop()
     while True:
+        poll_started = loop.time()
         if not hardware.connected:
             values = {}
+            hardware.signal_values.clear()
             hardware.status = "Not connected"
             data_unavailable_reason = (
                 "Not connected. Connect to a serial device to view pressure readings."
@@ -117,10 +120,12 @@ async def polling_loop() -> None:
                 data_unavailable_reason = ""
             except Exception as error:
                 values = {}
+                hardware.signal_values.clear()
                 data_unavailable_reason = f"Pressure read failed: {error}"
                 hardware.status = f"Polling error: {error}"
                 logger.exception("Modbus polling failed")
-        await asyncio.sleep(1)
+        remaining = config.poll_rate_ms / 1000 - (loop.time() - poll_started)
+        await asyncio.sleep(max(0, remaining))
 
 
 @app.on_startup
@@ -222,7 +227,6 @@ def dashboard() -> None:
             "E-STOP", icon="warning", color="red", on_click=lambda: toggle_estop()
         ).props("unelevated")
 
-    status_label = ui.label(hardware.status).classes("text-sm text-slate-600")
     with ui.row().classes("w-full items-start no-wrap"):
         with ui.tabs().props("vertical").classes("w-56 shrink-0") as tabs:
             dashboard_tab = ui.tab("dashboard", label="Data Dashboard", icon="speed")
@@ -266,7 +270,7 @@ def dashboard() -> None:
                     )
                 command_feedback = ui.label(last_command).classes("text-sm")
                 ui.separator()
-                ui.label("Additional command outputs").classes("text-lg font-bold")
+                #ui.label("Additional command outputs").classes("text-lg font-bold")
 
                 @ui.refreshable
                 def render_command_controls() -> None:
@@ -277,7 +281,8 @@ def dashboard() -> None:
                         if component.role == "Command" and component is not pressure_component
                     ]
                     if not other_commands:
-                        ui.label("Add command components in Pneumatics Setup.")
+                        #ui.label("Add command components in Pneumatics Setup.")
+                        pass
                     for component in other_commands:
                         with ui.row().classes("items-center"):
                             ui.label(component.name)
@@ -328,6 +333,21 @@ def dashboard() -> None:
                     timeout_input = ui.number(
                         "Timeout (s)", value=config.serial.timeout, min=0.1, step=0.1
                     )
+                with ui.row().classes("items-center"):
+                    poll_rate_input = ui.number(
+                        "Poll rate (ms)",
+                        value=config.poll_rate_ms,
+                        min=100,
+                        step=100,
+                    )
+                    signal_readouts_toggle = ui.switch(
+                        "Enable signal readouts", value=config.show_signal_readouts
+                    ).bind_value(config, "show_signal_readouts")
+                    ui.button(
+                        "Save settings",
+                        icon="save",
+                        on_click=lambda: save_modbus_preferences(),
+                    )
                 ui.label(
                     "Select a serial port and press Connect to begin hardware I/O. "
                     "Verify all register mappings before sending commands."
@@ -361,6 +381,9 @@ def dashboard() -> None:
                                 ui.input("Units").bind_value(component, "units")
                                 ui.number("Signal minimum").bind_value(component, "signal_min")
                                 ui.number("Signal maximum").bind_value(component, "signal_max")
+                                ui.input("Signal units").bind_value(
+                                    component, "signal_units"
+                                )
                                 ui.number("Modbus device ID", min=1, max=247).bind_value(
                                     component, "device_id"
                                 )
@@ -380,6 +403,9 @@ def dashboard() -> None:
                         icon="save",
                         on_click=lambda: save_components(),
                     )
+
+    with ui.footer().classes("items-center bg-gray-100"):
+        status_label = ui.label(hardware.status).classes("text-sm text-slate-600")
 
     async def toggle_estop() -> None:
         try:
@@ -434,7 +460,7 @@ def dashboard() -> None:
             if not new_settings.port.strip():
                 raise ValueError("Select a serial port before connecting.")
             config.serial = new_settings
-            config.save(CONFIG_PATH)
+            apply_modbus_preferences()
             values = {}
             data_unavailable_reason = "Waiting for pressure readings."
             await hardware.connect(new_settings)
@@ -450,6 +476,22 @@ def dashboard() -> None:
             status_label.set_text(f"Connection error: {error}")
             ui.notify(str(error), type="negative")
 
+    def apply_modbus_preferences() -> None:
+        poll_rate = poll_rate_input.value
+        if poll_rate is None or not float(poll_rate).is_integer():
+            raise ValueError("Poll rate must be a whole number of milliseconds.")
+        config.poll_rate_ms = int(poll_rate)
+        config.show_signal_readouts = signal_readouts_toggle.value
+        config.save(CONFIG_PATH)
+
+    def save_modbus_preferences() -> None:
+        try:
+            apply_modbus_preferences()
+            ui.notify("Modbus settings saved.", type="positive")
+        except (TypeError, ValueError, OSError) as error:
+            logger.exception("Could not save Modbus settings")
+            ui.notify(str(error), type="negative")
+
     def add_component() -> None:
         config.components.append(
             PneumaticComponent(
@@ -462,6 +504,7 @@ def dashboard() -> None:
                 units="",
                 signal_min=0,
                 signal_max=1,
+                signal_units="",
                 device_id=1,
                 pin="",
                 register=0,
@@ -499,6 +542,14 @@ def dashboard() -> None:
         )
         system = values.get(system_component.name) if system_component else None
         tool = values.get(tool_component.name) if tool_component else None
+        system_signal = (
+            hardware.signal_values.get(system_component.name)
+            if system_component
+            else None
+        )
+        tool_signal = (
+            hardware.signal_values.get(tool_component.name) if tool_component else None
+        )
         system_gauge.options["series"][0]["data"] = (
             [{"value": round(system, 1), "name": "System Pressure"}]
             if system is not None
@@ -511,11 +562,25 @@ def dashboard() -> None:
         )
         system_gauge.update()
         tool_gauge.update()
-        if system is not None:
-            system_readout.set_text(f"{system:.1f} psi")
+        if system is not None and system_component is not None:
+            readout = f"{system:.1f} {system_component.units}"
+            if config.show_signal_readouts and system_signal is not None:
+                signal_units = (
+                    f" {system_component.signal_units}"
+                    if system_component.signal_units
+                    else ""
+                )
+                readout += f" ({system_signal:.3f}{signal_units})"
+            system_readout.set_text(readout)
         system_readout.set_visibility(system is not None)
-        if tool is not None:
-            tool_readout.set_text(f"{tool:.1f} psi")
+        if tool is not None and tool_component is not None:
+            readout = f"{tool:.1f} {tool_component.units}"
+            if config.show_signal_readouts and tool_signal is not None:
+                signal_units = (
+                    f" {tool_component.signal_units}" if tool_component.signal_units else ""
+                )
+                readout += f" ({tool_signal:.3f}{signal_units})"
+            tool_readout.set_text(readout)
         tool_readout.set_visibility(tool is not None)
         data_available = system is not None and tool is not None
         if not data_available and not data_unavailable_notified:
