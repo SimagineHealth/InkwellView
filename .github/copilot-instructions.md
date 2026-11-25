@@ -16,7 +16,12 @@ system. The application entry point is `main.py`; dependencies belong in
   data is unavailable; never substitute zero for missing data.
 - Recreate/close the Modbus client when serial settings change.
 - Surface serial and Modbus failures in the UI and logs; a polling failure must
-  not terminate the polling loop.
+  not terminate the polling loop. Log expected offline/communication polling
+  failures without a traceback, and retain tracebacks for unexpected failures.
+- Write application logs to the local, Git-ignored `logs/inkwell.log` file.
+  The Log tab severity selector controls both displayed and file log levels;
+  raw Modbus frames are logged at `TRACE`. Clearing or pausing the UI log
+  display must not affect file logging.
 - On emergency stop, latch output inhibition at the hardware-write boundary,
   issue the configured pressure setpoint command at zero, and block every other
   local or remote command output until explicitly reset with `M999` or the
@@ -28,7 +33,7 @@ system. The application entry point is `main.py`; dependencies belong in
 
 ## Dashboard requirements
 
-- Provide vertical tabs for Data Dashboard, Modbus/Serial Setup, and Pneumatics
+- Provide vertical tabs for Control, Log, Modbus/Serial Setup, and Pneumatics
   Setup.
 - Keep an emergency-stop control in the header.
 - Show system and tool pressure as analog gauges and numeric readouts.

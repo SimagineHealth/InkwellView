@@ -30,9 +30,16 @@ recorded when the selected level is `TRACE`.
 The local G-code input and `/ws/control` WebSocket accept:
 
 - `G0 S<psi>` or `G1 S<psi>` to set the configured pressure setpoint.
+- `G4 P<milliseconds>` to pause execution for the specified non-negative
+  duration. For example, `G4 P250` waits 250 ms before the next command; it
+  does not change the pressure setpoint.
 - `M112` to command zero pressure and latch the software emergency stop, blocking
   local and remote command outputs until reset.
 - `M999` to clear the software stop.
+
+G-code programs run commands in order and may contain up to five non-blank
+commands. A `G4` dwell pauses that sequence; its `P` value is required and must
+be a finite, non-negative number of milliseconds.
 
 Set `INKWELL_CONTROL_TOKEN` to a strong secret to enable remote control. First
 send `{"type":"auth","token":"<secret>"}`; after the successful auth response,
