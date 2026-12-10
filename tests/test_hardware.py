@@ -16,15 +16,17 @@ class SuccessfulResponse:
 
 
 class RegisterResponse(SuccessfulResponse):
-    def __init__(self, value):
-        self.registers = [value]
+    def __init__(self, values):
+        self.registers = values
 
 
 class FakeModbusClient:
     def __init__(self):
         self.writes = []
+        self.input_reads = []
         self.connected = False
         self.register_value = 3000
+        self.input_register_values = {}
 
     async def connect(self):
         self.connected = True
@@ -42,7 +44,15 @@ class FakeModbusClient:
         return SuccessfulResponse()
 
     async def read_input_registers(self, **kwargs):
-        return RegisterResponse(self.register_value)
+        self.input_reads.append(kwargs)
+        start_address = kwargs["address"]
+        values = [
+            self.input_register_values.get(
+                start_address + offset, self.register_value
+            )
+            for offset in range(kwargs["count"])
+        ]
+        return RegisterResponse(values)
 
 
 class HardwareConnectionTests(unittest.TestCase):
@@ -79,6 +89,38 @@ class HardwareConnectionTests(unittest.TestCase):
                     controller.signal_values[component.name],
                     raw_register * component.scale,
                 )
+
+        asyncio.run(exercise())
+
+    def test_contiguous_analog_inputs_on_device_one_use_one_modbus_read(self):
+        async def exercise():
+            controller = ModbusController()
+            client = FakeModbusClient()
+            client.connected = True
+            client.input_register_values = {0: 3000, 1: 4000}
+            controller._client = client
+            components = DashboardConfig().components
+            system_component = components[0]
+            tool_component = components[2]
+
+            readings = await controller.read_measurements(components)
+
+            self.assertEqual(
+                client.input_reads,
+                [{"address": 0, "count": 2, "device_id": 1}],
+            )
+            self.assertEqual(
+                readings[system_component.name],
+                system_component.signal_to_value(3.0),
+            )
+            self.assertEqual(
+                readings[tool_component.name],
+                tool_component.signal_to_value(4.0),
+            )
+            self.assertEqual(
+                controller.signal_values,
+                {system_component.name: 3.0, tool_component.name: 4.0},
+            )
 
         asyncio.run(exercise())
 

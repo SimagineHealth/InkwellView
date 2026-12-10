@@ -84,6 +84,7 @@ class ModbusController:
             client = self._client
             if client is None:
                 raise ConnectionError("Modbus hardware is not connected.")
+            analog_components: dict[int, list[PneumaticComponent]] = {}
             for component in components:
                 if component.role != "Measurement":
                     continue
@@ -95,15 +96,46 @@ class ModbusController:
                     signal_value = float(response.bits[0])
                     value = component.signal_to_value(signal_value)
                 else:
-                    response = await client.read_input_registers(
-                        address=component.register, count=1, device_id=component.device_id
+                    analog_components.setdefault(component.device_id, []).append(
+                        component
                     )
-                    self._check_response(response, component.name)
-                    raw_value = response.registers[0]
-                    signal_value = raw_value * component.scale
-                    value = component.signal_to_value(signal_value)
+                    continue
                 readings[component.name] = value
                 signal_values[component.name] = signal_value
+
+            for device_id, device_components in analog_components.items():
+                ordered = sorted(device_components, key=lambda item: item.register)
+                groups: list[list[PneumaticComponent]] = []
+                for component in ordered:
+                    if (
+                        not groups
+                        or component.register > groups[-1][-1].register + 1
+                        or component.register - groups[-1][0].register >= 125
+                    ):
+                        groups.append([component])
+                    else:
+                        groups[-1].append(component)
+
+                for group in groups:
+                    start_address = group[0].register
+                    end_address = group[-1].register
+                    response = await client.read_input_registers(
+                        address=start_address,
+                        count=end_address - start_address + 1,
+                        device_id=device_id,
+                    )
+                    self._check_response(
+                        response, ", ".join(item.name for item in group)
+                    )
+                    for component in group:
+                        raw_value = response.registers[
+                            component.register - start_address
+                        ]
+                        signal_value = raw_value * component.scale
+                        readings[component.name] = component.signal_to_value(
+                            signal_value
+                        )
+                        signal_values[component.name] = signal_value
         self.signal_values = signal_values
         self.status = f"Connected to {self._port}"
         return readings

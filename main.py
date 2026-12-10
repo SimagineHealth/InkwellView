@@ -207,6 +207,7 @@ async def apply_gcode(line: str, *, log_pressure_command: bool = True) -> str:
             last_command = "M112 — stop latched; failed to command zero pressure"
             logger.exception("Emergency stop could not command zero pressure")
             raise
+        record_data_sample()
         last_command = "M112 — software emergency stop latched; pressure setpoint commanded to 0"
         return _log_gcode_result(last_command, logging.WARNING, line.strip())
     if command.action == "reset_estop":
@@ -242,6 +243,7 @@ async def apply_gcode(line: str, *, log_pressure_command: bool = True) -> str:
             raise ValueError(f"{command.pin} is not configured as a device-2 on/off command.")
         await hardware.write_output_state(component, command.output_value)
         output_states[component.name] = command.output_value
+        record_data_sample()
         value_text = "on" if command.output_value else "off"
         last_command = f"SET_PIN PIN={command.pin} VALUE={value_text}"
         return _log_gcode_result(
@@ -252,6 +254,7 @@ async def apply_gcode(line: str, *, log_pressure_command: bool = True) -> str:
     assert command.pressure is not None
     await hardware.write_command(component, command.pressure)
     setpoint = command.pressure
+    record_data_sample()
     last_command = f"SET_PIN PIN=ink_pressure VALUE={setpoint:g}"
     message = f"{last_command} — set pressure to {setpoint:g} {component.units}"
     if log_pressure_command:
@@ -269,8 +272,42 @@ def _log_gcode_result(
     return message
 
 
+def record_data_sample() -> None:
+    global active_data_logger, data_capture_error
+    capture = active_data_logger
+    if capture is None:
+        return
+    try:
+        system_component, tool_component = pressure_measurement_components()
+        capture.write_sample(
+            elapsed_ms=capture.elapsed_ms(),
+            pressure_setpoint=setpoint,
+            system_pressure=(
+                values.get(system_component.name)
+                if system_component is not None
+                else None
+            ),
+            tool_pressure=(
+                values.get(tool_component.name)
+                if tool_component is not None
+                else None
+            ),
+            vacuum_select=output_states.get("Vacuum Select"),
+            t0_select=output_states.get("Tool Select T0"),
+        )
+    except Exception as error:
+        data_capture_error = f"CSV data logging stopped: {error}"
+        active_data_logger = None
+        poll_interval_changed.set()
+        logger.exception("Could not write G-code telemetry to %s", DATA_LOG_PATH)
+        try:
+            capture.close()
+        except OSError:
+            logger.exception("Could not close G-code telemetry file")
+
+
 async def polling_loop() -> None:
-    global active_data_logger, data_capture_error, values, data_unavailable_reason
+    global values, data_unavailable_reason
     loop = asyncio.get_running_loop()
     last_poll_error: str | None = None
     while True:
@@ -312,33 +349,7 @@ async def polling_loop() -> None:
                 last_poll_error = str(error)
         capture = active_data_logger
         if poll_completed and capture is not None:
-            try:
-                system_component, tool_component = pressure_measurement_components()
-                capture.write_sample(
-                    elapsed_ms=capture.elapsed_ms(),
-                    pressure_setpoint=setpoint,
-                    system_pressure=(
-                        values.get(system_component.name)
-                        if system_component is not None
-                        else None
-                    ),
-                    tool_pressure=(
-                        values.get(tool_component.name)
-                        if tool_component is not None
-                        else None
-                    ),
-                    vacuum_select=output_states.get("Vacuum Select"),
-                    t0_select=output_states.get("Tool Select T0"),
-                )
-            except Exception as error:
-                data_capture_error = f"CSV data logging stopped: {error}"
-                active_data_logger = None
-                poll_interval_changed.set()
-                logger.exception("Could not write G-code telemetry to %s", DATA_LOG_PATH)
-                try:
-                    capture.close()
-                except OSError:
-                    logger.exception("Could not close G-code telemetry file")
+            record_data_sample()
 
         poll_interval_changed.clear()
         interval_ms = (
@@ -459,6 +470,7 @@ def dashboard() -> None:
             await hardware.write_command(component, value)
             if component.name in ("Vacuum Select", "Tool Select T0"):
                 output_states[component.name] = bool(value)
+            record_data_sample()
             logger.info("Component command sent: %s=%g", component.name, value)
             ui.notify(f"{component.name} command sent.", type="positive")
         except Exception as error:
