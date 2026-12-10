@@ -87,8 +87,8 @@ def parse_gcode_program(program: str) -> list[tuple[int, str, GCodeCommand]]:
     ]
     if not lines:
         raise ValueError("Enter at least one G-code command.")
-    if len(lines) > 5:
-        raise ValueError("Enter no more than five G-code commands.")
+    if len(lines) > 20:
+        raise ValueError("Enter no more than twenty G-code commands.")
 
     commands = []
     for line_number, line in lines:

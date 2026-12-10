@@ -65,22 +65,28 @@ class GCodeTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             parse_gcode("M112 G1 S2")
 
-    def test_program_accepts_up_to_five_commands_and_skips_blank_lines(self):
+    def test_program_accepts_up_to_twenty_commands_and_skips_blank_lines(self):
         commands = parse_gcode_program(
             "SET_PIN PIN=ink_pressure VALUE=1\n\nG4 P10\n"
-            "SET_PIN PIN=t0_select VALUE=on\n"
-            "SET_PIN PIN=t1_select VALUE=off\nM112"
+            + "\n".join(
+                f"SET_PIN PIN=t{index}_select VALUE=on" for index in range(7)
+            )
+            + "\n"
+            + "\n".join(
+                "SET_PIN PIN=ink_pressure VALUE=1" for _ in range(10)
+            )
+            + "\nM112"
         )
-        self.assertEqual(len(commands), 5)
+        self.assertEqual(len(commands), 20)
         self.assertEqual(commands[0][2].pressure, 1)
         self.assertEqual(commands[1][2].action, "dwell")
-        self.assertEqual(commands[-1][0], 6)
+        self.assertEqual(commands[-1][0], 21)
         self.assertEqual(commands[-1][2].action, "estop")
 
-    def test_program_rejects_more_than_five_commands(self):
-        with self.assertRaisesRegex(ValueError, "five"):
+    def test_program_rejects_more_than_twenty_commands(self):
+        with self.assertRaisesRegex(ValueError, "twenty"):
             parse_gcode_program(
-                "\n".join(["SET_PIN PIN=ink_pressure VALUE=1"] * 6)
+                "\n".join(["SET_PIN PIN=ink_pressure VALUE=1"] * 21)
             )
 
     def test_program_reports_invalid_command_line_before_execution(self):

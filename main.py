@@ -18,6 +18,7 @@ from pymodbus.exceptions import ModbusIOException
 from serial.tools import list_ports
 
 from inkwell_dashboard.gcode import parse_gcode, parse_gcode_program
+from inkwell_dashboard.data_logging import GCodeRunDataLogger
 from inkwell_dashboard.hardware import ModbusController, TRACE_LEVEL
 from inkwell_dashboard.models import (
     DashboardConfig,
@@ -28,6 +29,7 @@ from inkwell_dashboard.models import (
 ROOT = Path(__file__).resolve().parent
 CONFIG_PATH = ROOT / "config.json"
 LOG_PATH = ROOT / "logs" / "inkwell.log"
+DATA_LOG_PATH = ROOT / "logs" / "data.csv"
 LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
 
 LOG_FORMAT = "%(asctime)s [%(levelname)s] %(name)s: %(message)s"
@@ -147,6 +149,11 @@ setpoint = next(
 )
 last_command = "Ready"
 emergency_stopped = False
+output_states: dict[str, bool] = {}
+active_data_logger: GCodeRunDataLogger | None = None
+data_capture_error: str | None = None
+gcode_program_running = False
+poll_interval_changed = asyncio.Event()
 
 
 def setpoint_component() -> PneumaticComponent:
@@ -170,6 +177,22 @@ def setpoint_component() -> PneumaticComponent:
     if component is None:
         raise ValueError("Configure an Extrusion Pressure Setpoint command component.")
     return component
+
+
+def pressure_measurement_components(
+) -> tuple[PneumaticComponent | None, PneumaticComponent | None]:
+    measurements = [
+        item for item in config.components if item.role == "Measurement"
+    ]
+    system_component = next(
+        (item for item in measurements if item.name == "Extrusion Pressure"),
+        measurements[0] if measurements else None,
+    )
+    tool_component = next(
+        (item for item in measurements if item.name == "Tool Pressure"),
+        measurements[1] if len(measurements) > 1 else None,
+    )
+    return system_component, tool_component
 
 
 async def apply_gcode(line: str, *, log_pressure_command: bool = True) -> str:
@@ -218,6 +241,7 @@ async def apply_gcode(line: str, *, log_pressure_command: bool = True) -> str:
         ):
             raise ValueError(f"{command.pin} is not configured as a device-2 on/off command.")
         await hardware.write_output_state(component, command.output_value)
+        output_states[component.name] = command.output_value
         value_text = "on" if command.output_value else "off"
         last_command = f"SET_PIN PIN={command.pin} VALUE={value_text}"
         return _log_gcode_result(
@@ -246,11 +270,12 @@ def _log_gcode_result(
 
 
 async def polling_loop() -> None:
-    global values, data_unavailable_reason
+    global active_data_logger, data_capture_error, values, data_unavailable_reason
     loop = asyncio.get_running_loop()
     last_poll_error: str | None = None
     while True:
         poll_started = loop.time()
+        poll_completed = False
         if not hardware.connected:
             values = {}
             hardware.signal_values.clear()
@@ -262,11 +287,13 @@ async def polling_loop() -> None:
         else:
             try:
                 values = await hardware.read_measurements(config.components)
+                poll_completed = True
                 data_unavailable_reason = ""
                 if last_poll_error is not None:
                     logger.info("Modbus polling recovered")
                     last_poll_error = None
             except (ConnectionError, OSError, ModbusIOException) as error:
+                poll_completed = True
                 values = {}
                 hardware.signal_values.clear()
                 data_unavailable_reason = f"Pressure read failed: {error}"
@@ -276,14 +303,61 @@ async def polling_loop() -> None:
                     logger.warning("Modbus polling failed: %s", error)
                     last_poll_error = error_message
             except Exception as error:
+                poll_completed = True
                 values = {}
                 hardware.signal_values.clear()
                 data_unavailable_reason = f"Pressure read failed: {error}"
                 hardware.status = f"Polling error: {error}"
                 logger.exception("Unexpected Modbus polling failure")
                 last_poll_error = str(error)
-        remaining = config.poll_rate_ms / 1000 - (loop.time() - poll_started)
-        await asyncio.sleep(max(0, remaining))
+        capture = active_data_logger
+        if poll_completed and capture is not None:
+            try:
+                system_component, tool_component = pressure_measurement_components()
+                capture.write_sample(
+                    elapsed_ms=capture.elapsed_ms(),
+                    pressure_setpoint=setpoint,
+                    system_pressure=(
+                        values.get(system_component.name)
+                        if system_component is not None
+                        else None
+                    ),
+                    tool_pressure=(
+                        values.get(tool_component.name)
+                        if tool_component is not None
+                        else None
+                    ),
+                    vacuum_select=output_states.get("Vacuum Select"),
+                    t0_select=output_states.get("Tool Select T0"),
+                )
+            except Exception as error:
+                data_capture_error = f"CSV data logging stopped: {error}"
+                active_data_logger = None
+                poll_interval_changed.set()
+                logger.exception("Could not write G-code telemetry to %s", DATA_LOG_PATH)
+                try:
+                    capture.close()
+                except OSError:
+                    logger.exception("Could not close G-code telemetry file")
+
+        poll_interval_changed.clear()
+        interval_ms = (
+            active_data_logger.sample_interval_ms
+            if active_data_logger is not None
+            else config.poll_rate_ms
+        )
+        remaining = interval_ms / 1000 - (loop.time() - poll_started)
+        if remaining > 0:
+            try:
+                await asyncio.wait_for(
+                    poll_interval_changed.wait(), timeout=remaining
+                )
+            except asyncio.TimeoutError:
+                pass
+            else:
+                poll_interval_changed.clear()
+        else:
+            poll_interval_changed.clear()
 
 
 @app.on_startup
@@ -293,6 +367,15 @@ async def start_services() -> None:
 
 @app.on_shutdown
 async def stop_services() -> None:
+    global active_data_logger
+    capture = active_data_logger
+    active_data_logger = None
+    poll_interval_changed.set()
+    if capture is not None:
+        try:
+            capture.close()
+        except OSError:
+            logger.exception("Could not close G-code telemetry file")
     await hardware.close()
 
 
@@ -374,6 +457,8 @@ def dashboard() -> None:
             return
         try:
             await hardware.write_command(component, value)
+            if component.name in ("Vacuum Select", "Tool Select T0"):
+                output_states[component.name] = bool(value)
             logger.info("Component command sent: %s=%g", component.name, value)
             ui.notify(f"{component.name} command sent.", type="positive")
         except Exception as error:
@@ -479,6 +564,11 @@ def dashboard() -> None:
                         pressure_feedback = ui.label().classes("text-sm")
                                                 
                     with ui.tab_panel(gcode_tab):
+                        gcode_sample_interval = ui.select(
+                            [50, 100, 200],
+                            value=100,
+                            label="G-code polling interval (ms)",
+                        ).classes("w-64")
                         gcode_input = ui.textarea(
                             "G-code",
                             placeholder=(
@@ -486,11 +576,13 @@ def dashboard() -> None:
                                 "SET_PIN PIN=vacuum_select VALUE=on\n"
                                 "SET_PIN PIN=t0_select VALUE=off\nM112"
                             ),
-                        ).props("rows=5").classes("w-full")
+                        ).props("rows=10").classes("w-full")
                         ui.button(
                             "Run commands",
                             icon="play_arrow",
-                            on_click=lambda: submit_gcode(gcode_input.value),
+                            on_click=lambda: submit_gcode(
+                                gcode_input.value, gcode_sample_interval.value
+                            ),
                         )
                         command_feedback = ui.label(last_command).classes(
                             "text-sm whitespace-pre-line"
@@ -722,7 +814,10 @@ def dashboard() -> None:
             pressure_feedback.set_text(str(error))
             ui.notify(str(error), type="negative")
 
-    async def submit_gcode(program: str | None) -> None:
+    async def submit_gcode(
+        program: str | None, sample_interval_ms: int | None
+    ) -> None:
+        global active_data_logger, data_capture_error, gcode_program_running
         try:
             commands = parse_gcode_program(program or "")
         except (ValueError, RuntimeError, IOError) as error:
@@ -730,22 +825,54 @@ def dashboard() -> None:
             ui.notify(str(error), type="negative")
             return
 
-        results = []
-        for line_number, line, _ in commands:
-            try:
-                message = await apply_gcode(line)
-            except (ValueError, RuntimeError, IOError) as error:
-                results.append(f"Line {line_number} failed: {error}")
-                command_feedback.set_text("\n".join(results))
-                ui.notify(str(error), type="negative")
-                return
+        if sample_interval_ms not in (50, 100, 200):
+            message = "Select a G-code data sample interval of 50, 100, or 200 ms."
+            command_feedback.set_text(message)
+            ui.notify(message, type="negative")
+            return
+        if gcode_program_running:
+            ui.notify("A G-code program is already running.", type="negative")
+            return
+        try:
+            capture = GCodeRunDataLogger(DATA_LOG_PATH, sample_interval_ms)
+        except OSError as error:
+            logger.exception("Could not start G-code telemetry file %s", DATA_LOG_PATH)
+            ui.notify(f"Could not start G-code data logging: {error}", type="negative")
+            return
 
-            results.append(f"Line {line_number}: {message}")
+        gcode_program_running = True
+        active_data_logger = capture
+        data_capture_error = None
+        poll_interval_changed.set()
+        results = []
+        try:
+            for line_number, line, _ in commands:
+                try:
+                    message = await apply_gcode(line)
+                except (ValueError, RuntimeError, IOError) as error:
+                    results.append(f"Line {line_number} failed: {error}")
+                    command_feedback.set_text("\n".join(results))
+                    ui.notify(str(error), type="negative")
+                    return
+
+                results.append(f"Line {line_number}: {message}")
+                command_feedback.set_text("\n".join(results))
+                pressure_value.set_value(setpoint)
+                stop_button.set_text("E-STOP ACTIVE" if emergency_stopped else "E-STOP")
+                stop_button.props("color=grey" if emergency_stopped else "color=red")
             command_feedback.set_text("\n".join(results))
-            pressure_value.set_value(setpoint)
-            stop_button.set_text("E-STOP ACTIVE" if emergency_stopped else "E-STOP")
-            stop_button.props("color=grey" if emergency_stopped else "color=red")
-        command_feedback.set_text("\n".join(results))
+        finally:
+            if active_data_logger is capture:
+                active_data_logger = None
+            gcode_program_running = False
+            poll_interval_changed.set()
+            try:
+                capture.close()
+            except OSError as error:
+                data_capture_error = f"Could not close G-code data log: {error}"
+                logger.exception("Could not close G-code telemetry file")
+            if data_capture_error is not None:
+                ui.notify(data_capture_error, type="negative")
 
     async def connect_serial() -> None:
         global values, data_unavailable_reason
@@ -867,17 +994,7 @@ def dashboard() -> None:
 
     def refresh_dashboard() -> None:
         nonlocal data_unavailable_notified
-        measurements = [
-            item for item in config.components if item.role == "Measurement"
-        ]
-        system_component = next(
-            (item for item in measurements if item.name == "Extrusion Pressure"),
-            measurements[0] if measurements else None,
-        )
-        tool_component = next(
-            (item for item in measurements if item.name == "Tool Pressure"),
-            measurements[1] if len(measurements) > 1 else None,
-        )
+        system_component, tool_component = pressure_measurement_components()
         system = values.get(system_component.name) if system_component else None
         tool = values.get(tool_component.name) if tool_component else None
         system_signal = (

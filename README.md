@@ -44,9 +44,14 @@ The local G-code input and `/ws/control` WebSocket accept:
   local and remote command outputs until reset.
 - `M999` to clear the software stop.
 
-G-code programs run commands in order and may contain up to five non-blank
+G-code programs run commands in order and may contain up to twenty non-blank
 commands. A `G4` dwell pauses that sequence; its `P` value is required and must
 be a finite, non-negative number of milliseconds.
+Running a program from the G-code tab appends pressure and selector samples to
+`logs/data.csv`. Choose a temporary 50, 100, or 200 ms polling interval; each
+row is recorded when a Modbus measurement poll completes. Each run starts with
+an absolute local timestamp and column headers. Unavailable readings and
+selector states not yet commanded are left blank.
 
 Set `INKWELL_CONTROL_TOKEN` to a strong secret to enable remote control. First
 send `{"type":"auth","token":"<secret>"}`; after the successful auth response,
