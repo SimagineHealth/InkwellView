@@ -16,6 +16,7 @@ Open a second terminal to run the websocket client.
 {"type": "gcode", "line": "G4 P250"}
 {"ok":true,"message":"Paused for 250 ms"}
 ```
+(May need --linemode-strip-newlines for websocat on powershell)
 
 ## Method 2 — python script
 Open a second terminal to run the websocket client

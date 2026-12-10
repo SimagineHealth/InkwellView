@@ -172,7 +172,7 @@ def setpoint_component() -> PneumaticComponent:
     return component
 
 
-async def apply_gcode(line: str) -> str:
+async def apply_gcode(line: str, *, log_pressure_command: bool = True) -> str:
     global setpoint, last_command, emergency_stopped
     command = parse_gcode(line)
     if command.action == "estop":
@@ -185,29 +185,63 @@ async def apply_gcode(line: str) -> str:
             logger.exception("Emergency stop could not command zero pressure")
             raise
         last_command = "M112 — software emergency stop latched; pressure setpoint commanded to 0"
-        return _log_gcode_result(last_command, logging.WARNING)
+        return _log_gcode_result(last_command, logging.WARNING, line.strip())
     if command.action == "reset_estop":
         await hardware.clear_emergency_stop()
         emergency_stopped = False
         last_command = "M999 — software emergency stop cleared"
-        return _log_gcode_result(last_command)
+        return _log_gcode_result(last_command, command=line.strip())
     if command.action == "dwell":
         assert command.duration_ms is not None
         await asyncio.sleep(command.duration_ms / 1000)
         last_command = f"Paused for {command.duration_ms:g} ms"
-        return _log_gcode_result(last_command)
+        return _log_gcode_result(last_command, command=line.strip())
     if emergency_stopped:
         raise RuntimeError("Software emergency stop is active; clear it with M999.")
+    if command.action == "set_output":
+        assert command.pin is not None
+        assert command.output_value is not None
+        component_name = (
+            "Vacuum Select"
+            if command.pin == "vacuum_select"
+            else f"Tool Select T{command.pin[1]}"
+        )
+        component = next(
+            (item for item in config.components if item.name == component_name),
+            None,
+        )
+        if (
+            component is None
+            or component.role != "Command"
+            or component.value_type != "on/off"
+            or component.device_id != 2
+        ):
+            raise ValueError(f"{command.pin} is not configured as a device-2 on/off command.")
+        await hardware.write_output_state(component, command.output_value)
+        value_text = "on" if command.output_value else "off"
+        last_command = f"SET_PIN PIN={command.pin} VALUE={value_text}"
+        return _log_gcode_result(
+            last_command, command=line.strip()
+        )
+
     component = setpoint_component()
     assert command.pressure is not None
     await hardware.write_command(component, command.pressure)
     setpoint = command.pressure
-    last_command = line.strip()
-    return _log_gcode_result(f"Set pressure to {setpoint:g} {component.units}")
+    last_command = f"SET_PIN PIN=ink_pressure VALUE={setpoint:g}"
+    message = f"{last_command} — set pressure to {setpoint:g} {component.units}"
+    if log_pressure_command:
+        _log_gcode_result(message, command=line.strip())
+    return message
 
 
-def _log_gcode_result(message: str, level: int = logging.INFO) -> str:
-    logger.log(level, "G-code result: %s", message)
+def _log_gcode_result(
+    message: str, level: int = logging.INFO, command: str | None = None
+) -> str:
+    if command is not None:
+        logger.log(level, "G-code command: %s", command)
+    else:
+        logger.log(level, "G-code result: %s", message)
     return message
 
 
@@ -340,6 +374,7 @@ def dashboard() -> None:
             return
         try:
             await hardware.write_command(component, value)
+            logger.info("Component command sent: %s=%g", component.name, value)
             ui.notify(f"{component.name} command sent.", type="positive")
         except Exception as error:
             logger.exception("Could not send command for %s", component.name)
@@ -446,7 +481,11 @@ def dashboard() -> None:
                     with ui.tab_panel(gcode_tab):
                         gcode_input = ui.textarea(
                             "G-code",
-                            placeholder="G1 S12.5\nM112",
+                            placeholder=(
+                                "SET_PIN PIN=ink_pressure VALUE=12.5\n"
+                                "SET_PIN PIN=vacuum_select VALUE=on\n"
+                                "SET_PIN PIN=t0_select VALUE=off\nM112"
+                            ),
                         ).props("rows=5").classes("w-full")
                         ui.button(
                             "Run commands",
@@ -666,10 +705,19 @@ def dashboard() -> None:
         if value is None:
             return
         try:
-            message = await apply_gcode(f"G1 S{float(value):g}")
+            pressure = float(value)
+            message = await apply_gcode(
+                f"SET_PIN PIN=ink_pressure VALUE={pressure:g}",
+                log_pressure_command=False,
+            )
+            logger.info(
+                "Component command sent: System Pressure=%g%s",
+                pressure,
+                setpoint_component().units,
+            )
             pressure_value.set_value(setpoint)
             pressure_feedback.set_text(message)
-            #pressure_command.set_text(f"Command display: {last_command}")
+            command_feedback.set_text(last_command)
         except (ValueError, RuntimeError, IOError) as error:
             pressure_feedback.set_text(str(error))
             ui.notify(str(error), type="negative")

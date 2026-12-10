@@ -4,9 +4,39 @@ from inkwell_dashboard.gcode import parse_gcode, parse_gcode_program
 
 
 class GCodeTests(unittest.TestCase):
-    def test_pressure_commands_accept_s_and_p_words(self):
-        self.assertEqual(parse_gcode("G1 S12.5").pressure, 12.5)
-        self.assertEqual(parse_gcode("G0 P4 ; set pressure").pressure, 4)
+    def test_set_pin_command_sets_pressure(self):
+        command = parse_gcode("SET_PIN PIN=ink_pressure VALUE=12.5")
+        self.assertEqual(command.action, "set_pressure")
+        self.assertEqual(command.pressure, 12.5)
+        self.assertEqual(
+            parse_gcode("set_pin pin=INK_PRESSURE value=4 ; set pressure").pressure,
+            4,
+        )
+
+    def test_set_pin_rejects_other_pins_and_invalid_values(self):
+        for line in (
+            "SET_PIN PIN=other VALUE=12",
+            "SET_PIN PIN=ink_pressure",
+            "SET_PIN PIN=ink_pressure VALUE=nan",
+            "SET_PIN PIN=t0_select VALUE=1",
+        ):
+            with self.subTest(line=line), self.assertRaises(ValueError):
+                parse_gcode(line)
+
+    def test_output_set_pin_commands_allow_independent_on_off_values(self):
+        vacuum = parse_gcode("SET_PIN PIN=vacuum_select VALUE=on")
+        tool_on = parse_gcode("SET_PIN PIN=t0_select VALUE=ON")
+        tool_off = parse_gcode("SET_PIN PIN=t6_select VALUE=off")
+
+        self.assertEqual((vacuum.action, vacuum.pin, vacuum.output_value),
+                         ("set_output", "vacuum_select", True))
+        self.assertEqual((tool_on.pin, tool_on.output_value), ("t0_select", True))
+        self.assertEqual((tool_off.pin, tool_off.output_value), ("t6_select", False))
+
+    def test_legacy_selector_commands_are_rejected(self):
+        for line in ("VACUUM_SELECT", "T0", "T7"):
+            with self.subTest(line=line), self.assertRaises(ValueError):
+                parse_gcode(line)
 
     def test_emergency_stop_commands(self):
         self.assertEqual(parse_gcode("M112").action, "estop")
@@ -31,16 +61,16 @@ class GCodeTests(unittest.TestCase):
 
     def test_invalid_or_ambiguous_pressure_command_is_rejected(self):
         with self.assertRaises(ValueError):
-            parse_gcode("G1 S2 P3")
-        with self.assertRaises(ValueError):
             parse_gcode("G28")
         with self.assertRaises(ValueError):
             parse_gcode("M112 G1 S2")
-        with self.assertRaises(ValueError):
-            parse_gcode("G1 X2 S3")
 
     def test_program_accepts_up_to_five_commands_and_skips_blank_lines(self):
-        commands = parse_gcode_program("G1 S1\n\nG4 P10\nG1 S3\nG1 S4\nM112")
+        commands = parse_gcode_program(
+            "SET_PIN PIN=ink_pressure VALUE=1\n\nG4 P10\n"
+            "SET_PIN PIN=t0_select VALUE=on\n"
+            "SET_PIN PIN=t1_select VALUE=off\nM112"
+        )
         self.assertEqual(len(commands), 5)
         self.assertEqual(commands[0][2].pressure, 1)
         self.assertEqual(commands[1][2].action, "dwell")
@@ -49,11 +79,18 @@ class GCodeTests(unittest.TestCase):
 
     def test_program_rejects_more_than_five_commands(self):
         with self.assertRaisesRegex(ValueError, "five"):
-            parse_gcode_program("\n".join(["G1 S1"] * 6))
+            parse_gcode_program(
+                "\n".join(["SET_PIN PIN=ink_pressure VALUE=1"] * 6)
+            )
 
     def test_program_reports_invalid_command_line_before_execution(self):
         with self.assertRaisesRegex(ValueError, "Line 2"):
-            parse_gcode_program("G1 S1\nG28")
+            parse_gcode_program("SET_PIN PIN=ink_pressure VALUE=1\nG28")
+
+    def test_legacy_motion_pressure_commands_are_rejected(self):
+        for line in ("G0 S12", "G1 S12"):
+            with self.subTest(line=line), self.assertRaises(ValueError):
+                parse_gcode(line)
 
 
 if __name__ == "__main__":

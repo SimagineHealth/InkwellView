@@ -29,7 +29,14 @@ recorded when the selected level is `TRACE`.
 
 The local G-code input and `/ws/control` WebSocket accept:
 
-- `G0 S<psi>` or `G1 S<psi>` to set the configured pressure setpoint.
+- `SET_PIN PIN=ink_pressure VALUE=<psi>` to set the configured pressure
+  setpoint; for example, `SET_PIN PIN=ink_pressure VALUE=12.5`.
+- `SET_PIN PIN=vacuum_select VALUE=on|off` to independently control the vacuum
+  output.
+- `SET_PIN PIN=t0_select VALUE=on|off` to independently control tool T0.
+  `t1_select` through `t6_select` are also supported when the corresponding
+  `Tool Select Tn` on/off component is configured on Modbus device 2. Each
+  command writes only its specified output.
 - `G4 P<milliseconds>` to pause execution for the specified non-negative
   duration. For example, `G4 P250` waits 250 ms before the next command; it
   does not change the pressure setpoint.
@@ -44,7 +51,8 @@ be a finite, non-negative number of milliseconds.
 Set `INKWELL_CONTROL_TOKEN` to a strong secret to enable remote control. First
 send `{"type":"auth","token":"<secret>"}`; after the successful auth response,
 the WebSocket accepts G-code JSON such as
-`{"type":"gcode","line":"G1 S12.5"}` and responds with a JSON status. For
+`{"type":"gcode","line":"SET_PIN PIN=ink_pressure VALUE=12.5"}` and responds
+with a JSON status. For
 network access, set `INKWELL_HOST` to the desired interface and protect the
 dashboard with suitable network controls.
 The emergency stop only inhibits commands issued through this application; it

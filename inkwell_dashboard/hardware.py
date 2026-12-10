@@ -121,6 +121,16 @@ class ModbusController:
                 raise RuntimeError("Software emergency stop is active; clear it with M999.")
             await self._write_command_locked(component, value)
 
+    async def write_output_state(
+        self, component: PneumaticComponent, enabled: bool
+    ) -> None:
+        if component.role != "Command" or component.value_type != "on/off":
+            raise ValueError(f"{component.name} is not an on/off command component.")
+        async with self._io_lock:
+            if self._outputs_inhibited:
+                raise RuntimeError("Software emergency stop is active; clear it with M999.")
+            await self._write_output_state_locked(component, enabled)
+
     async def emergency_stop(self, pressure_component: PneumaticComponent) -> None:
         self._outputs_inhibited = True
         async with self._io_lock:
@@ -162,6 +172,26 @@ class ModbusController:
             self.status = f"Command error: {error}"
             logger.exception("Modbus command failed for %s", component.name)
             raise IOError(f"Modbus command failed for {component.name}: {error}") from error
+
+    async def _write_output_state_locked(
+        self, component: PneumaticComponent, enabled: bool
+    ) -> None:
+        client = self._client
+        if client is None:
+            raise ConnectionError("Modbus hardware is not connected.")
+        try:
+            response = await client.write_coils(
+                address=component.register,
+                values=[enabled],
+                device_id=component.device_id,
+            )
+            self._check_response(response, component.name)
+        except ValueError:
+            raise
+        except Exception as error:
+            self.status = f"Command error: {error}"
+            logger.exception("Modbus output command failed for %s", component.name)
+            raise IOError(f"Modbus output command failed for {component.name}: {error}") from error
 
     @staticmethod
     def _check_response(response: object, component_name: str) -> None:

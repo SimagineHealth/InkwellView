@@ -3,7 +3,11 @@ import unittest
 from unittest.mock import patch
 
 from inkwell_dashboard.hardware import ModbusController, TRACE_LEVEL
-from inkwell_dashboard.models import DashboardConfig, SerialSettings
+from inkwell_dashboard.models import (
+    DashboardConfig,
+    PneumaticComponent,
+    SerialSettings,
+)
 
 
 class SuccessfulResponse:
@@ -30,6 +34,10 @@ class FakeModbusClient:
         self.connected = False
 
     async def write_register(self, **kwargs):
+        self.writes.append(kwargs)
+        return SuccessfulResponse()
+
+    async def write_coils(self, **kwargs):
         self.writes.append(kwargs)
         return SuccessfulResponse()
 
@@ -155,6 +163,78 @@ class HardwareConnectionTests(unittest.TestCase):
             await controller.clear_emergency_stop()
             await controller.write_command(component, 10)
             self.assertEqual(client.writes[1]["value"], 1250)
+
+        asyncio.run(exercise())
+
+    def test_output_state_changes_only_the_requested_device_two_coil(self):
+        async def exercise():
+            controller = ModbusController()
+            client = FakeModbusClient()
+            client.connected = True
+            controller._client = client
+            vacuum, tool = [
+                PneumaticComponent(
+                    name=name,
+                    model="",
+                    role="Command",
+                    value_type="on/off",
+                    minimum=0,
+                    maximum=1,
+                    units="",
+                    signal_min=0,
+                    signal_max=1,
+                    device_id=2,
+                    pin=pin,
+                    register=register,
+                    scale=1,
+                )
+                for name, pin, register in (
+                    ("Vacuum Select", "DO1", 0),
+                    ("Tool Select T0", "DO2", 1),
+                )
+            ]
+
+            await controller.write_output_state(vacuum, True)
+            await controller.write_output_state(tool, False)
+
+            self.assertEqual(len(client.writes), 2)
+            self.assertEqual(
+                client.writes[0],
+                {"address": 0, "values": [True], "device_id": 2},
+            )
+            self.assertEqual(
+                client.writes[1],
+                {"address": 1, "values": [False], "device_id": 2},
+            )
+
+        asyncio.run(exercise())
+
+    def test_output_selection_is_blocked_by_emergency_stop(self):
+        async def exercise():
+            controller = ModbusController()
+            client = FakeModbusClient()
+            client.connected = True
+            controller._client = client
+            component = PneumaticComponent(
+                name="Vacuum Select",
+                model="",
+                role="Command",
+                value_type="on/off",
+                minimum=0,
+                maximum=1,
+                units="",
+                signal_min=0,
+                signal_max=1,
+                device_id=2,
+                pin="DO1",
+                register=0,
+                scale=1,
+            )
+            await controller.emergency_stop(DashboardConfig().components[1])
+
+            with self.assertRaisesRegex(RuntimeError, "emergency stop is active"):
+                await controller.write_output_state(component, True)
+            self.assertEqual(len(client.writes), 1)
 
         asyncio.run(exercise())
 
