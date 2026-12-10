@@ -52,6 +52,15 @@ Running a program from the G-code tab appends pressure and selector samples to
 row is recorded when a Modbus measurement poll completes. Each run starts with
 an absolute local timestamp and column headers. Unavailable readings and
 selector states not yet commanded are left blank.
+Open [plot_last_gcode_run.ipynb](./plot_last_gcode_run.ipynb) in VS Code and
+install notebook dependencies into the project environment:
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install -r requirements-notebook.txt
+```
+
+In the notebook's kernel picker, select the project's `.venv` interpreter, then
+run its code cell to plot pressure and output states from the latest run.
 
 Set `INKWELL_CONTROL_TOKEN` to a strong secret to enable remote control. First
 send `{"type":"auth","token":"<secret>"}`; after the successful auth response,
